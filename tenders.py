@@ -240,14 +240,37 @@ def alert_once(st, tg, key, text, every_hours=12):
 # ---------------------------------------------------------------- фильтр
 
 def tender_texts(t):
-    parts = [t.get("title"), t.get("description"), t.get("title_en")]
-    for it in t.get("items") or []:
-        parts.append(it.get("description"))
-        parts.append(it.get("description_en"))
+    """Текст для поиска слов: название, описание, лоты и позиции.
+
+    В больших закупках (много позиций) одно слово в мелкой позиции («ролик інвертора»
+    среди 140 позиций оргтехники) — не повод присылать тендер. Поэтому позиции
+    учитываются, только если их немного или подходящих среди них не меньше трети.
+    """
+    head = [t.get("title"), t.get("description"), t.get("title_en")]
     for lot in t.get("lots") or []:
-        parts.append(lot.get("title"))
-        parts.append(lot.get("description"))
-    return " \n ".join(p for p in parts if p).lower()
+        head += [lot.get("title"), lot.get("description")]
+    items = [" ".join(filter(None, [it.get("description"), it.get("description_en")])) for it in t.get("items") or []]
+    return " \n ".join(p for p in head if p).lower(), [i.lower() for i in items if i]
+
+
+def text_hits(t, cfg):
+    head, items = tender_texts(t)
+    labels = []
+    for rx, label in cfg["_kw"]:
+        if rx.search(head):
+            labels.append(label)
+    item_labels = {}
+    matched_items = 0
+    for it in items:
+        hit = False
+        for rx, label in cfg["_kw"]:
+            if rx.search(it):
+                item_labels[label] = 1
+                hit = True
+        matched_items += hit
+    if items and matched_items and (len(items) <= 3 or matched_items / len(items) >= 1 / 3):
+        labels += [l for l in item_labels if l not in labels]
+    return labels
 
 
 def tender_cpvs(t):
@@ -317,12 +340,10 @@ def match_tender(t, cfg):
                 r = f"CPV {cid} ({label})"
                 if r not in reasons:
                     reasons.append(r)
-    text = tender_texts(t)
-    for rx, label in cfg["_kw"]:
-        if rx.search(text):
-            r = f"слово «{label}»"
-            if r not in reasons:
-                reasons.append(r)
+    for label in text_hits(t, cfg):
+        r = f"слово «{label}»"
+        if r not in reasons:
+            reasons.append(r)
     if not reasons:
         return False, [], False, None, "нет кодов CPV и слов из фильтра"
     for rx in cfg["_ex"]:
