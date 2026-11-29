@@ -1,0 +1,55 @@
+name: tenders
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"   # каждые 15 минут
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check — проверка, test — тестовое сообщение, help — памятка, status — состояние, setup — меню бота"
+        default: check
+        type: choice
+        options: [check, test, help, status, setup]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tenders
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Загрузить память бота
+        run: |
+          mkdir -p state
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            git fetch -q --depth=1 origin state
+            git show origin/state:state.json > state/state.json
+          fi
+
+      - name: Проверка тендеров
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATE_DIR: state
+        run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
+
+      - name: Сохранить память бота
+        if: success() && (github.event.inputs.mode || 'check') == 'check'
+        run: |
+          cd state
+          git init -q
+          git checkout -q -b state
+          git add state.json
+          git -c user.name="tenders-bot" -c user.email="tenders-bot@users.noreply.github.com" commit -qm "state $(date -u +%FT%TZ)"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" state
