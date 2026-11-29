@@ -497,7 +497,7 @@ def process_queue(st, cfg, tg, deadline):
     ids = [k for k, _ in order]
     done = matched = errors = 0
     batch = 64
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         for i in range(0, len(ids), batch):
             if now_ts() > deadline:
                 break
