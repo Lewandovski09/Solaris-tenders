@@ -8,6 +8,8 @@ import tenders as T
 real = json.load(open(os.path.join(os.path.dirname(__file__), "real_odesa_2026-11.json")))
 for t in real:   # сроки в будущем, чтобы тест не устаревал
     t["tenderPeriod"]["endDate"] = "2099-01-01T10:00:00+02:00"
+real[0]["mainProcurementCategory"] = "works"   # остальные — поставка без монтажа или Market
+real[2]["mainProcurementCategory"] = "works"
 db = {t["id"]: t for t in real}
 other = {"id": "f" * 32, "tenderID": "UA-X", "status": "active.tendering", "procurementMethodType": "aboveThreshold",
          "title": "Будівництво сонячної електростанції 1 МВт", "value": {"amount": 25_000_000, "currency": "UAH"},
@@ -106,15 +108,15 @@ g = FakeTG()
 def press(act, first):
     T.handle_vote(st, g, {"id": "1", "data": f"v:{act}:t{tid[:16]}", "from": {"first_name": first},
                           "message": {"chat": {"id": -1}, "message_id": 5}})
-press("y", "Георгий"); press("o", "Георгий"); press("o", "Иван"); press("n", "Иван")
+press("y", "Георгий"); press("n", "Иван"); press("y", "Олег")
 v = st["sent"][tid]["votes"]
-assert v["y"] == ["Георгий"] and v["n"] == ["Иван"] and v["own"] == "Георгий", v
+assert v["y"] == ["Георгий", "Олег"] and v["n"] == ["Иван"], v
 kb = [e for e in edits if e[0] == "editMessageReplyMarkup"][-1][1]["reply_markup"]["inline_keyboard"]
 print("Кнопки после нажатий:", [b["text"] for row in kb for b in row])
-assert any("Ведёт: Георгий" in b["text"] for row in kb for b in row)
-press("y", "Георгий"); assert st["sent"][tid]["votes"]["y"] == []
-answers = [e[1]["text"] for e in edits if e[0] == "answerCallbackQuery"]
-assert "Уже ведёт Георгий. Пусть он снимет отметку." in answers
+assert len(kb) == 2 and len(kb[1]) == 2      # только «Открыть» и две кнопки
+press("n", "Георгий"); assert st["sent"][tid]["votes"]["y"] == ["Олег"] and "Георгий" in st["sent"][tid]["votes"]["n"]
+press("n", "Георгий"); assert "Георгий" not in st["sent"][tid]["votes"]["n"]
+press("o", "Георгий")  # старая кнопка «Взял себе» на старых сообщениях не ломает бота
 # Сводка недели
 out = []
 class G2:
@@ -124,3 +126,15 @@ T.weekly_report(st, T.load_config(), G2(), force=True)
 print("\n" + re.sub(r"<[^>]+>", "", out[0]))
 assert "ТОВ Конкурент" in out[0] and "-19%" in out[0]
 print("\nКнопки и сводка — ОК")
+
+# Чистая поставка без монтажа не приходит, поставка с монтажом и работы — приходят
+cfg = T.load_config()
+def mk(title, cat, cpv="09331200-0"):
+    return {"title": title, "mainProcurementCategory": cat, "procurementMethodType": "aboveThreshold",
+            "value": {"amount": 500000, "currency": "UAH"}, "procuringEntity": {"address": {"region": "Одеська область"}},
+            "items": [{"description": title, "classification": {"id": cpv}}]}
+assert not T.match_tender(mk("Сонячні панелі 450 Вт", "goods"), cfg)[0]
+assert T.match_tender(mk("Придбання та встановлення сонячних панелей", "goods"), cfg)[0]
+assert T.match_tender(mk("Сонячна електростанція", "works"), cfg)[0]
+assert not T.match_tender(mk("Інвертор гібридний Deye 10 кВт", "goods", "31150000-2"), cfg)[0]
+print("Поставка без монтажа отсекается — ОК")

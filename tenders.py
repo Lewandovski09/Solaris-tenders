@@ -181,6 +181,7 @@ def load_config():
     c["_ex"] = [re.compile(p, re.I) for p in c["exclude_words"]]
     c["_cat"] = [(name, re.compile(p, re.I), bool(main)) for name, p, main in c.get("categories", [])]
     c["_deye"] = re.compile(c.get("deye_words") or "deye", re.I)
+    c["_install"] = re.compile(c.get("install_words") or "монтаж", re.I)
     return c
 
 
@@ -334,6 +335,20 @@ def to_uah(amount, cur):
     return amount * RATES.get(cur or "UAH", RATES["USD"])
 
 
+def proc_category(t):
+    """goods / works / services. У планов поля нет — определяем по CPV: 45… работы, 50… и выше услуги."""
+    if t.get("mainProcurementCategory"):
+        return t["mainProcurementCategory"]
+    cpvs = [c for c, _ in tender_cpvs(t)]
+    if not cpvs:
+        return None
+    if any(c.startswith("45") for c in cpvs):
+        return "works"
+    if all(int(c[:2]) >= 50 for c in cpvs if c[:2].isdigit()):
+        return "services"
+    return "goods"
+
+
 def match_tender(t, cfg):
     """Возвращает (подходит_ли, причины, домашний_регион, сумма_в_грн, пояснение_отказа)."""
     if t.get("procurementMethodType") in cfg["skip_method_types"]:
@@ -361,6 +376,10 @@ def match_tender(t, cfg):
     el = cfg.get("exclude_only_electricity_cpv") or []
     if cpvs and el and all(any(c.startswith(p) for p in el) for c, _ in cpvs) and not any(r.startswith("CPV") for r in reasons):
         return False, reasons, False, None, "закупка электроэнергии"
+    if cfg.get("skip_goods") and proc_category(t) == "goods":
+        head, items = tender_texts(t)
+        if not cfg["_install"].search(head + " " + " ".join(items)):
+            return False, reasons, False, None, "чистая поставка товара без монтажа"
     home = is_home(t, cfg)
     amount, cur, _ = tender_value(t)
     uah = to_uah(amount, cur)
@@ -438,8 +457,8 @@ def tender_message(t, reasons, home, uah, cfg=None):
     if t.get("lots") and len(t["lots"]) > 1:
         lines.append(f"📦 Лотов: {len(t['lots'])}")
     lines.append(f"📋 {METHOD_NAMES.get(t.get('procurementMethodType'), t.get('procurementMethodType'))}")
-    if PROC_CATEGORY.get(t.get("mainProcurementCategory")):
-        lines.append(PROC_CATEGORY[t["mainProcurementCategory"]])
+    if PROC_CATEGORY.get(proc_category(t)):
+        lines.append(PROC_CATEGORY[proc_category(t)])
     if t.get("status") == "active.enquiries" and enq:
         lines.append(f"❓ Вопросы до: {fmt_dt(enq)}")
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(end)}</b>{days_left(end)}")
@@ -478,11 +497,8 @@ def vote_keyboard(s, url, key):
         names = v.get(act) or []
         label = VOTE_LABELS[act] + (": " + ", ".join(names) if names else "")
         row.append({"text": short(label, 40), "callback_data": f"v:{act}:{key}"})
-    owner = v.get("own")
-    own_label = f"👤 Ведёт: {owner}" if owner else "👤 Взял себе"
     open_text = "Открыть план" if key.startswith("p") else "Открыть в Prozorro"
-    return [[{"text": open_text, "url": url}], row,
-            [{"text": short(own_label, 40), "callback_data": f"v:o:{key}"}]]
+    return [[{"text": open_text, "url": url}], row]
 
 
 def find_by_key(st, key):
@@ -520,16 +536,8 @@ def handle_vote(st, tg, cq):
             if name in v.get(other, []):
                 v[other].remove(name)
             note = "Отмечено: " + VOTE_LABELS[act]
-    elif act == "o":
-        if v.get("own") == name:
-            v.pop("own")
-            note = "Вы больше не ведёте этот тендер"
-        elif v.get("own"):
-            note = f"Уже ведёт {v['own']}. Пусть он снимет отметку."
-        else:
-            v["own"] = name
-            v["own_at"] = now_ts()
-            note = "Теперь этот тендер ведёте вы"
+    else:
+        note = "Эта кнопка больше не используется"
     url = (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
     tg.call("editMessageReplyMarkup", {"chat_id": (msg.get("chat") or {}).get("id") or tg.chat,
                                        "message_id": msg.get("message_id") or rec.get("mid"),
@@ -833,6 +841,8 @@ def plan_message(p, t, reasons, start, cfg):
         lines.append(f"📍 {esc(reg)}")
     lines.append(f"💰 Плановая сумма: {fmt_money(b.get('amount'), b.get('currency') or 'UAH')}")
     lines.append(f"🗓 Планируют объявить тендер: <b>{when}</b>")
+    if PROC_CATEGORY.get(proc_category(t)):
+        lines.append(PROC_CATEGORY[proc_category(t)])
     m = (p.get("tender") or {}).get("procurementMethodType")
     if m:
         lines.append(f"📋 {METHOD_NAMES.get(m, m)}")
@@ -946,10 +956,10 @@ def weekly_report(st, cfg, tg, force=False):
     votes = [v.get("votes") or {} for v in allrec if v.get("at", 0) > t7]
     y = sum(1 for v in votes if v.get("y"))
     n = sum(1 for v in votes if v.get("n"))
-    own = [v for v in allrec if (v.get("votes") or {}).get("own") and not v.get("final")]
-    lines += ["", f"<b>👥 Команда</b>\n👍 Берём: {y}, 👎 Не наше: {n}, в работе: {len(own)}"]
-    for v in own[:10]:
-        lines.append(f"• {esc(v['votes']['own'])}: {esc(short(v['title'], 60))}")
+    lines += ["", f"<b>👥 Команда</b>\n👍 Берём: {y}, 👎 Не наше: {n}"]
+    taken = [v for v in allrec if (v.get("votes") or {}).get("y") and not v.get("final")]
+    for v in taken[:10]:
+        lines.append(f"• {esc(', '.join(v['votes']['y']))}: {esc(short(v['title'], 60))}")
     nocat = {}
     for v in allrec:
         if v.get("at", 0) > t7 and (v.get("votes") or {}).get("n") and not (v.get("votes") or {}).get("y"):
@@ -967,9 +977,9 @@ HELP = """<b>Бот тендеров Solaris</b>
 Ищет тендеры на СЭС, солнечные панели, инверторы, АКБ, ДБЖ и резервное питание.
 
 <b>Что присылает</b>
-☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye
+☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Чистая поставка товара без монтажа не присылается
 📅 Планы закупок: тендера ещё нет, а заказчик уже запланировал СЭС или резервное питание — можно прийти заранее
-📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, кто что ведёт
+📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, что взяли в работу
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
 ⏰ Напоминание за 2 дня до конца приёма предложений
@@ -978,9 +988,8 @@ HELP = """<b>Бот тендеров Solaris</b>
 Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
 
 <b>Кнопки под тендером</b>
-👍 Берём — участвуем (может нажать несколько человек)
+👍 Берём — участвуем, на кнопке видно, кто нажал
 👎 Не наше — не подходит; по этим отметкам видно, что убрать из фильтра
-👤 Взял себе — я ответственный за этот тендер; кнопка покажет «Ведёт: имя»
 Нажатие ещё раз снимает отметку. Бот обрабатывает кнопки при следующей проверке — до 15 минут.
 
 <b>Команды</b>
@@ -1099,7 +1108,7 @@ def refresh(st, cfg, tg):
         time.sleep(0.3)
     log(f"Обновление: оставлено {keep}, кнопки {buttons}, удалено {deleted}")
     tg.send(f"🔄 Обновил присланные тендеры: кнопки добавлены к {buttons}, удалено {deleted} "
-            f"(запросы цены Prozorro Market и то, что теперь отсекает фильтр).")
+            f"(то, что теперь отсекает фильтр: поставка без монтажа, Prozorro Market).")
 
 
 # ---------------------------------------------------------------- main
