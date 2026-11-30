@@ -9,7 +9,7 @@ on:
         description: "check — проверка, test — тест, help — памятка, status — состояние, setup — меню, refresh — кнопки на старые тендеры, weekly — сводка сейчас"
         default: check
         type: choice
-        options: [check, test, help, status, setup, cleanup, refresh, weekly]
+        options: [check, test, help, status, setup, cleanup, refresh, weekly, purge]
       arg:
         description: "Для cleanup: id тендеров Prozorro через запятую, которые тоже удалить"
         default: ""

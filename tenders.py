@@ -982,7 +982,6 @@ HELP = """<b>Бот тендеров Solaris</b>
 📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, что взяли в работу
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
-⏰ Напоминание за 2 дня до конца приёма предложений
 
 <b>Откуда</b>: Prozorro — все государственные закупки Украины.
 Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
@@ -1111,6 +1110,37 @@ def refresh(st, cfg, tg):
             f"(то, что теперь отсекает фильтр: поставка без монтажа, Prozorro Market).")
 
 
+def purge(st, cfg, tg):
+    """Удаляет все сообщения бота в группе, кроме карточек оставшихся тендеров и планов.
+    Номера прочих сообщений (напоминания, ответы, служебные) бот не хранил, поэтому идёт по
+    диапазону номеров. Если бот — админ с правом удалять чужие сообщения, ничего не делает,
+    чтобы не удалить сообщения людей."""
+    me = tg.call("getMe", {})
+    bot_id = ((me or {}).get("result") or {}).get("id")
+    mem = tg.call("getChatMember", {"chat_id": tg.chat, "user_id": bot_id}) if bot_id else None
+    info = (mem or {}).get("result") or {}
+    if not info or (info.get("status") in ("administrator", "creator") and info.get("can_delete_messages", True)):
+        log("Бот — администратор с правом удаления (или статус неизвестен):", info.get("status"))
+        tg.send("⚠️ Не стал чистить группу: бот — администратор и мог бы удалить сообщения людей. Уберите у бота права администратора и повторите.")
+        return
+    keep = {v["mid"] for v in st.get("sent", {}).values() if v.get("mid") and not v.get("final")}
+    keep |= {v["mid"] for v in st.get("plans_sent", {}).values() if v.get("mid")}
+    known = [v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if v.get("mid")]
+    lo = max(1, min(known) - 30) if known else 1
+    hi = tg.send(HELP)  # свежая памятка — верхняя граница, её не трогаем
+    if not hi:
+        return
+    deleted = 0
+    for m in range(lo, hi):
+        if m in keep:
+            continue
+        r = tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": m}, quiet=True)
+        if r and r.get("ok"):
+            deleted += 1
+        time.sleep(0.04)
+    log(f"Чистка: номера {lo}–{hi - 1}, оставлено {len(keep)}, удалено {deleted}")
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -1137,6 +1167,9 @@ def main():
     if mode == "refresh":
         refresh(st, cfg, tg)
         save_state(st)
+        return
+    if mode == "purge":
+        purge(st, cfg, tg)
         return
     if mode == "weekly":
         weekly_report(st, cfg, tg, force=True)

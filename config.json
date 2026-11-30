@@ -7,7 +7,7 @@
   "outside_min_uah": 1000000,
   "home_min_uah": 0,
   "backfill_days": 3,
-  "reminder_days_before": 2,
+  "reminder_days_before": 0,
   "cpv_strong": {
     "09331": "сонячні панелі / фотомодулі",
     "09332": "сонячні установки",
