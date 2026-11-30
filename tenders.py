@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 KYIV = ZoneInfo("Europe/Kyiv")
@@ -26,6 +26,11 @@ STATE_DIR = os.environ.get("STATE_DIR", os.path.join(HERE, "state"))
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 API = "https://public-api.prozorro.gov.ua/api/2.5"
 TENDER_URL = "https://prozorro.gov.ua/tender/{}"
+PLAN_URL = "https://prozorro.gov.ua/plan/{}"
+MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
+          "октябрь", "ноябрь", "декабрь"]
+PROC_CATEGORY = {"goods": "📦 Поставка товара", "works": "🛠 Работы (монтаж, строительство)",
+                 "services": "🔧 Услуги"}
 UA = "Solaris-tenders-bot/1.0 (+https://github.com)"
 
 RUN_BUDGET_SEC = int(os.environ.get("RUN_BUDGET_SEC", "600"))   # сколько секунд можно работать за запуск
@@ -175,6 +180,7 @@ def load_config():
     c["_kw"] = [(re.compile(p, re.I), label) for p, label in c["keywords"]]
     c["_ex"] = [re.compile(p, re.I) for p in c["exclude_words"]]
     c["_cat"] = [(name, re.compile(p, re.I), bool(main)) for name, p, main in c.get("categories", [])]
+    c["_deye"] = re.compile(c.get("deye_words") or "deye", re.I)
     return c
 
 
@@ -187,7 +193,7 @@ class TG:
         self.dry = not (self.token and self.chat)
         self.sent_now = 0
 
-    def call(self, method, payload):
+    def call(self, method, payload, quiet=False):
         if not self.token:
             return None
         url = f"https://api.telegram.org/bot{self.token}/{method}"
@@ -203,7 +209,8 @@ class TG:
                         wait = 5
                     time.sleep(wait + 1)
                     continue
-                log("Telegram", method, e.code, body[:300])
+                if not quiet and "message is not modified" not in body:
+                    log("Telegram", method, e.code, body[:300])
                 return None
             except Exception as e:
                 log("Telegram", method, e)
@@ -370,6 +377,13 @@ def match_tender(t, cfg):
 
 # ---------------------------------------------------------------- сообщения
 
+def plural(n, one, few, many):
+    n = abs(int(n)) % 100
+    if 11 <= n <= 14:
+        return many
+    return {1: one, 2: few, 3: few, 4: few}.get(n % 10, many)
+
+
 def short(s, n):
     s = re.sub(r"\s+", " ", str(s or "")).strip()
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -401,12 +415,17 @@ def tender_message(t, reasons, home, uah, cfg=None):
     cat, main = tender_category(t, cfg) if cfg else ("☀️ Тендер", False)
     where = "Одесская область" if home else "другая область, крупный"
     head = f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b> · {where}"
+    flags = []
+    if end and cfg and (end - datetime.now(timezone.utc)).total_seconds() < cfg.get("urgent_days", 3) * 86400:
+        flags.append("⚡ Срочно: мало времени на подготовку")
+    if cfg and is_deye(t, cfg):
+        flags.append("🟢 Deye — наше оборудование")
     money = fmt_money(amount, cur)
     if cur and cur != "UAH" and uah:
         money += f" (≈ {fmt_money(uah)})"
     if amount is not None:
         money += " с НДС" if vat else (" без НДС" if vat is False else "")
-    lines = [head, "", f"<b>{esc(short(t.get('title'), 300))}</b>", ""]
+    lines = [head] + flags + ["", f"<b>{esc(short(t.get('title'), 300))}</b>", ""]
     lines.append(f"🏛 Заказчик: {esc(short(pe.get('name'), 150))}")
     reg = region_label(t)
     if reg:
@@ -419,6 +438,8 @@ def tender_message(t, reasons, home, uah, cfg=None):
     if t.get("lots") and len(t["lots"]) > 1:
         lines.append(f"📦 Лотов: {len(t['lots'])}")
     lines.append(f"📋 {METHOD_NAMES.get(t.get('procurementMethodType'), t.get('procurementMethodType'))}")
+    if PROC_CATEGORY.get(t.get("mainProcurementCategory")):
+        lines.append(PROC_CATEGORY[t["mainProcurementCategory"]])
     if t.get("status") == "active.enquiries" and enq:
         lines.append(f"❓ Вопросы до: {fmt_dt(enq)}")
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(end)}</b>{days_left(end)}")
@@ -435,8 +456,85 @@ def tender_message(t, reasons, home, uah, cfg=None):
         lines += ["", "<b>Что закупают:</b>"] + it_lines
     lines += ["", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
     lines.append(f"🆔 {esc(tid)}")
-    buttons = [[{"text": "Открыть в Prozorro", "url": TENDER_URL.format(tid)}]]
+    buttons = vote_keyboard({}, TENDER_URL.format(tid), "t" + (t.get("id") or "")[:16])
     return "\n".join(lines), buttons
+
+
+def is_deye(t, cfg):
+    head, items = tender_texts(t)
+    return bool(cfg["_deye"].search(head + " " + " ".join(items)))
+
+
+# ---------------------------------------------------------------- кнопки «Берём / Не наше / Взял себе»
+
+VOTE_LABELS = {"y": "👍 Берём", "n": "👎 Не наше"}
+
+
+def vote_keyboard(s, url, key):
+    """Кнопки под тендером. s — запись из памяти (голоса), key — t/p + 16 символов id."""
+    v = s.get("votes") or {}
+    row = []
+    for act in ("y", "n"):
+        names = v.get(act) or []
+        label = VOTE_LABELS[act] + (": " + ", ".join(names) if names else "")
+        row.append({"text": short(label, 40), "callback_data": f"v:{act}:{key}"})
+    owner = v.get("own")
+    own_label = f"👤 Ведёт: {owner}" if owner else "👤 Взял себе"
+    open_text = "Открыть план" if key.startswith("p") else "Открыть в Prozorro"
+    return [[{"text": open_text, "url": url}], row,
+            [{"text": short(own_label, 40), "callback_data": f"v:o:{key}"}]]
+
+
+def find_by_key(st, key):
+    kind, pref = key[:1], key[1:]
+    store = st.get("plans_sent", {}) if kind == "p" else st.get("sent", {})
+    for k, rec in store.items():
+        if k.startswith(pref):
+            return k, rec
+    return None, None
+
+
+def handle_vote(st, tg, cq):
+    data = cq.get("data") or ""
+    user = cq.get("from") or {}
+    name = short(" ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or user.get("username") or "?", 20)
+    msg = cq.get("message") or {}
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "v":
+        return
+    act, key = parts[1], parts[2]
+    k, rec = find_by_key(st, key)
+    if not rec:
+        tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Этот тендер бот уже не помнит"})
+        return
+    v = rec.setdefault("votes", {})
+    note = ""
+    if act in ("y", "n"):
+        other = "n" if act == "y" else "y"
+        lst = v.setdefault(act, [])
+        if name in lst:
+            lst.remove(name)
+            note = "Отметка снята"
+        else:
+            lst.append(name)
+            if name in v.get(other, []):
+                v[other].remove(name)
+            note = "Отмечено: " + VOTE_LABELS[act]
+    elif act == "o":
+        if v.get("own") == name:
+            v.pop("own")
+            note = "Вы больше не ведёте этот тендер"
+        elif v.get("own"):
+            note = f"Уже ведёт {v['own']}. Пусть он снимет отметку."
+        else:
+            v["own"] = name
+            v["own_at"] = now_ts()
+            note = "Теперь этот тендер ведёте вы"
+    url = (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
+    tg.call("editMessageReplyMarkup", {"chat_id": (msg.get("chat") or {}).get("id") or tg.chat,
+                                       "message_id": msg.get("message_id") or rec.get("mid"),
+                                       "reply_markup": {"inline_keyboard": vote_keyboard(rec, url, key)}})
+    tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": note}, quiet=True)
 
 
 def award_summary(t):
@@ -552,6 +650,7 @@ def process_queue(st, cfg, tg, deadline):
                                     errors += 1
                                     continue
                                 sent[tid] = {"tid": t.get("tenderID"), "title": short(t.get("title"), 120),
+                                             "cat": tender_category(t, cfg)[0], "exp": uah,
                                              "end": (t.get("tenderPeriod") or {}).get("endDate"),
                                              "st": t.get("status"), "at": now_ts(), "mid": mid, "home": home,
                                              "uah": uah, "src": "prozorro"}
@@ -588,6 +687,8 @@ def handle_update(st, cfg, tg, t):
             s["reminded"] = False
     s["end"] = new_end or s.get("end")
     if status != s.get("st"):
+        if status in ("cancelled", "unsuccessful"):
+            s["closed_at"] = now_ts()
         if status == "cancelled":
             tg.send(f"❌ <b>Тендер отменён</b>: {title}", btn, reply_to=mid)
         elif status == "unsuccessful":
@@ -606,6 +707,11 @@ def handle_update(st, cfg, tg, t):
                 lines.append(f"Ожидаемая стоимость была: {fmt_money(amount, cur)}")
             tg.send("\n".join(lines), btn, reply_to=mid)
             s["award_sent"] = True
+            aw = [a for a in t.get("awards") or [] if a.get("status") == "active"][0]
+            sup = (aw.get("suppliers") or [{}])[0]
+            s["award"] = {"name": short(sup.get("name") or (sup.get("identifier") or {}).get("legalName"), 80),
+                          "amount": to_uah((aw.get("value") or {}).get("amount"), (aw.get("value") or {}).get("currency")),
+                          "exp": to_uah(amount, cur), "bids": nbids, "at": now_ts()}
     if status in FINAL_STATUSES:
         s["final"] = True
 
@@ -640,11 +746,218 @@ def prune(st):
     cut = now_ts() - SENT_KEEP_DAYS * 86400
     st["sent"] = {k: v for k, v in st.get("sent", {}).items() if v.get("at", 0) > cut}
     st["stats"] = {k: v for k, v in st.get("stats", {}).items() if today - int(k) <= 60}
+    st["pchecked"] = {k: d for k, d in st.get("pchecked", {}).items() if today - d <= 120}
+    st["plans_sent"] = {k: v for k, v in st.get("plans_sent", {}).items() if v.get("at", 0) > now_ts() - 365 * 86400}
+    if len(st.get("pqueue", {})) > 60000:
+        st["pqueue"] = dict(list(st["pqueue"].items())[-60000:])
     # обновления по старым отправленным, если очередь раздулась
     q = st.get("queue", {})
     if len(q) > 60000:
         log("Очередь слишком большая, обрезаю старое")
         st["queue"] = dict(list(q.items())[-60000:])
+
+
+# ---------------------------------------------------------------- планы закупок
+
+def plans_feed_scan(st, cfg, deadline):
+    """Лента изменений планов: в очередь — запланированные (scheduled) планы заказчиков Одесской области."""
+    pc = cfg.get("plans") or {}
+    pl = st.setdefault("plans", {})
+    q = st.setdefault("pqueue", {})
+    checked = st.setdefault("pchecked", {})
+    if not pl.get("offset"):
+        pl["offset"] = str(int(now_ts() - pc.get("backfill_days", 14) * 86400))
+        log("Планы: первый запуск, читаю ленту за", pc.get("backfill_days", 14), "дней")
+    pages = added = 0
+    while now_ts() < deadline:
+        qs = urllib.parse.urlencode({"offset": pl["offset"], "limit": 1000, "opt_fields": "status,procuringEntity"})
+        data = http_json(f"{API}/plans?{qs}", timeout=60)
+        items = data.get("data") or []
+        pages += 1
+        for it in items:
+            if it.get("status") != "scheduled" or it["id"][:16] in checked:
+                continue
+            reg = (((it.get("procuringEntity") or {}).get("address") or {}).get("region") or "").lower()
+            if reg and not any(w in reg for w in cfg["home_region_words"]):
+                continue  # без региона у заказчика — проверим по покупателю (buyers) после загрузки
+            if it["id"] not in q:
+                added += 1
+            q[it["id"]] = 1
+        nxt = (data.get("next_page") or {}).get("offset")
+        if nxt:
+            pl["offset"] = str(nxt)
+        if len(items) < 1000:
+            pl["caught_up_at"] = now_ts()
+            break
+    log(f"Планы: страниц {pages}, в очередь {added}, в очереди {len(q)}")
+
+
+def plan_as_tender(p):
+    pe = p.get("procuringEntity") or ((p.get("buyers") or [{}])[0])
+    if not (pe.get("address") or {}).get("region") and p.get("buyers"):
+        pe = dict(pe, address=(p["buyers"][0].get("address") or {}))
+    b = p.get("budget") or {}
+    items = p.get("items") or []
+    if not items and p.get("classification"):
+        items = [{"description": b.get("description"), "classification": p["classification"]}]
+    return {"id": p.get("id"), "title": b.get("description") or (p.get("classification") or {}).get("description"),
+            "procurementMethodType": (p.get("tender") or {}).get("procurementMethodType"),
+            "value": {"amount": b.get("amount"), "currency": b.get("currency") or "UAH"},
+            "procuringEntity": pe, "items": items}
+
+
+def plan_lead_ok(p, cfg):
+    """Есть ли время до объявления тендера: плановый старт в следующем месяце и позже или через N дней."""
+    start = parse_dt(((p.get("tender") or {}).get("tenderPeriod") or {}).get("startDate"))
+    if not start:
+        return True, None
+    now = datetime.now(KYIV)
+    st_k = start.astimezone(KYIV)
+    later_month = (st_k.year, st_k.month) > (now.year, now.month)
+    far = (start - datetime.now(timezone.utc)).total_seconds() >= (cfg.get("plans") or {}).get("min_lead_days", 10) * 86400
+    return (later_month or far), st_k
+
+
+def plan_message(p, t, reasons, start, cfg):
+    cat, main = tender_category(t, cfg)
+    pe = t.get("procuringEntity") or {}
+    b = p.get("budget") or {}
+    when = f"{MONTHS[start.month - 1]} {start.year}" if start else "не указано"
+    lines = [f"📅 <b>План закупки</b> · {esc(cat)} · Одесская область"]
+    if is_deye(t, cfg):
+        lines.append("🟢 Deye — наше оборудование")
+    lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
+              f"🏛 Заказчик: {esc(short(pe.get('name'), 150))}"]
+    reg = region_label(t)
+    if reg:
+        lines.append(f"📍 {esc(reg)}")
+    lines.append(f"💰 Плановая сумма: {fmt_money(b.get('amount'), b.get('currency') or 'UAH')}")
+    lines.append(f"🗓 Планируют объявить тендер: <b>{when}</b>")
+    m = (p.get("tender") or {}).get("procurementMethodType")
+    if m:
+        lines.append(f"📋 {METHOD_NAMES.get(m, m)}")
+    lines += ["", "💡 Тендера ещё нет: есть время прийти к заказчику, сделать расчёт и предложить решение.",
+              "", "🔎 Почему попал: " + esc("; ".join(reasons[:4])), f"🆔 {esc(p.get('planID'))}"]
+    return "\n".join(lines), vote_keyboard({}, PLAN_URL.format(p.get("planID")), "p" + p["id"][:16])
+
+
+def process_plans(st, cfg, tg, deadline):
+    q = st.setdefault("pqueue", {})
+    checked = st.setdefault("pchecked", {})
+    psent = st.setdefault("plans_sent", {})
+    today = int(now_ts() // 86400)
+    ids = list(q)
+    done = found = 0
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for i in range(0, len(ids), 48):
+            if now_ts() > deadline:
+                break
+            chunk = ids[i:i + 48]
+            futs = {ex.submit(http_json, f"{API}/plans/{pid}", timeout=40): pid for pid in chunk}
+            for f in as_completed(futs):
+                pid = futs[f]
+                try:
+                    p = f.result()["data"]
+                except urllib.error.HTTPError as e:
+                    if e.code in (404, 410):
+                        q.pop(pid, None)
+                    continue
+                except Exception:
+                    continue
+                q.pop(pid, None)
+                done += 1
+                checked[pid[:16]] = today
+                if p.get("status") != "scheduled" or p.get("tender_id") or pid in psent:
+                    continue
+                t = plan_as_tender(p)
+                ok, reasons, home, uah, why = match_tender(t, cfg)
+                if not ok or not home:
+                    continue
+                lead, start = plan_lead_ok(p, cfg)
+                if not lead:
+                    continue
+                text, btn = plan_message(p, t, reasons, start, cfg)
+                mid = tg.send(text, btn)
+                if mid is None and not tg.dry:
+                    checked.pop(pid[:16], None)
+                    q[pid] = 1
+                    continue
+                psent[pid] = {"tid": p.get("planID"), "title": short(t.get("title"), 120), "at": now_ts(),
+                              "mid": mid, "cat": tender_category(t, cfg)[0], "uah": uah,
+                              "start": start.isoformat() if start else None}
+                found += 1
+    log(f"Планы: обработано {done}, найдено {found}, осталось {len(q)}")
+
+
+# ---------------------------------------------------------------- еженедельная сводка
+
+def weekly_report(st, cfg, tg, force=False):
+    now = datetime.now(KYIV)
+    week = now.strftime("%G-W%V")
+    if not force:
+        if "weekly" not in st:
+            st["weekly"] = week  # первая неделя — без сводки, данных ещё нет
+            return
+        if st["weekly"] == week or now.weekday() != 0 or now.hour < 9:
+            return
+    st["weekly"] = week
+    t7 = now_ts() - 7 * 86400
+    t90 = now_ts() - 90 * 86400
+    sent = [v for v in st.get("sent", {}).values() if v.get("home")]
+    plans = list(st.get("plans_sent", {}).values())
+    new_t = [v for v in sent if v.get("at", 0) > t7]
+    new_p = [v for v in plans if v.get("at", 0) > t7]
+    lines = [f"📈 <b>Неделя по тендерам Одесской области</b> ({(now - timedelta(days=7)).strftime('%d.%m')}–{now.strftime('%d.%m')})", ""]
+    lines.append(f"Найдено: тендеров {len(new_t)}, планов закупок {len(new_p)}")
+    cats = {}
+    for v in new_t:
+        cats[v.get("cat") or "📦 Другое"] = cats.get(v.get("cat") or "📦 Другое", 0) + 1
+    for c, n in sorted(cats.items(), key=lambda x: -x[1]):
+        lines.append(f"  {c}: {n}")
+    res = [v for v in sent if (v.get("award") or {}).get("at", 0) > t7]
+    if res:
+        lines += ["", "<b>🏆 Итоги за неделю</b>"]
+        for v in sorted(res, key=lambda v: -(v["award"].get("amount") or 0)):
+            a = v["award"]
+            disc = ""
+            if a.get("amount") and a.get("exp"):
+                disc = f" ({(a['amount'] / a['exp'] - 1) * 100:+.0f}% к ожидаемой)"
+            bids = f", участников {a['bids']}" if a.get("bids") else ""
+            lines.append(f"• {esc(short(v['title'], 70))}\n  {esc(a.get('name'))} — {fmt_money(a.get('amount'))}{disc}{bids}")
+    closed = [v for v in sent if v.get("closed_at", 0) > t7]
+    if closed:
+        lines.append(f"\n❌ Отменено или не состоялось: {len(closed)}")
+    # рынок за 90 дней
+    aw90 = [v["award"] for v in sent if (v.get("award") or {}).get("at", 0) > t90 and v["award"].get("amount")]
+    if aw90:
+        top = {}
+        for a in aw90:
+            x = top.setdefault(a.get("name") or "?", [0, 0.0])
+            x[0] += 1
+            x[1] += a["amount"]
+        discs = [a["amount"] / a["exp"] - 1 for a in aw90 if a.get("exp")]
+        lines += ["", f"<b>🥇 Кто выигрывает (90 дней, {len(aw90)} {plural(len(aw90), 'тендер', 'тендера', 'тендеров')})</b>"]
+        for name, (n, total) in sorted(top.items(), key=lambda x: (-x[1][0], -x[1][1]))[:5]:
+            lines.append(f"• {esc(name)} — {n} {plural(n, 'победа', 'победы', 'побед')}, {fmt_money(total)}")
+        if discs:
+            lines.append(f"Средняя цена победителя: {sum(discs) / len(discs) * 100:+.0f}% к ожидаемой стоимости")
+    # работа команды
+    allrec = sent + plans
+    votes = [v.get("votes") or {} for v in allrec if v.get("at", 0) > t7]
+    y = sum(1 for v in votes if v.get("y"))
+    n = sum(1 for v in votes if v.get("n"))
+    own = [v for v in allrec if (v.get("votes") or {}).get("own") and not v.get("final")]
+    lines += ["", f"<b>👥 Команда</b>\n👍 Берём: {y}, 👎 Не наше: {n}, в работе: {len(own)}"]
+    for v in own[:10]:
+        lines.append(f"• {esc(v['votes']['own'])}: {esc(short(v['title'], 60))}")
+    nocat = {}
+    for v in allrec:
+        if v.get("at", 0) > t7 and (v.get("votes") or {}).get("n") and not (v.get("votes") or {}).get("y"):
+            nocat[v.get("cat") or "📦 Другое"] = nocat.get(v.get("cat") or "📦 Другое", 0) + 1
+    if nocat:
+        lines.append("Чаще всего «Не наше»: " + ", ".join(f"{c} ({k})" for c, k in sorted(nocat.items(), key=lambda x: -x[1])[:3])
+                     + " — можно отключить эти типы в фильтре.")
+    tg.send("\n".join(lines))
 
 
 # ---------------------------------------------------------------- команды в группе
@@ -654,13 +967,21 @@ HELP = """<b>Бот тендеров Solaris</b>
 Ищет тендеры на СЭС, солнечные панели, инверторы, АКБ, ДБЖ и резервное питание.
 
 <b>Что присылает</b>
-☀️ Новые тендеры по Одесской области (любой суммы) с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ
+☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye
+📅 Планы закупок: тендера ещё нет, а заказчик уже запланировал СЭС или резервное питание — можно прийти заранее
+📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, кто что ведёт
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
 ⏰ Напоминание за 2 дня до конца приёма предложений
 
 <b>Откуда</b>: Prozorro — все государственные закупки Украины.
 Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
+
+<b>Кнопки под тендером</b>
+👍 Берём — участвуем (может нажать несколько человек)
+👎 Не наше — не подходит; по этим отметкам видно, что убрать из фильтра
+👤 Взял себе — я ответственный за этот тендер; кнопка покажет «Ведёт: имя»
+Нажатие ещё раз снимает отметку. Бот обрабатывает кнопки при следующей проверке — до 15 минут.
 
 <b>Команды</b>
 /status — как работает бот, сколько найдено
@@ -692,11 +1013,19 @@ def handle_commands(st, tg):
     if not tg.token:
         return
     off = st.get("tg_offset", 0)
-    r = tg.call("getUpdates", {"offset": off, "timeout": 0, "allowed_updates": ["message"]})
+    r = tg.call("getUpdates", {"offset": off, "timeout": 0, "allowed_updates": ["message", "callback_query"]})
     if not r or not r.get("ok"):
         return
     for upd in r["result"]:
         st["tg_offset"] = upd["update_id"] + 1
+        if upd.get("callback_query"):
+            cq = upd["callback_query"]
+            if str(((cq.get("message") or {}).get("chat") or {}).get("id")) == tg.chat:
+                try:
+                    handle_vote(st, tg, cq)
+                except Exception:
+                    log("Кнопка:", traceback.format_exc())
+            continue
         msg = upd.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id"))
         text = (msg.get("text") or "").strip()
@@ -742,6 +1071,37 @@ def cleanup(st, cfg, tg, extra_ids):
             + ("" if deleted == len(mids) else f" Не удалось удалить {len(mids) - deleted} — Telegram не даёт боту удалять сообщения старше 48 часов, их можно удалить вручную."))
 
 
+def refresh(st, cfg, tg):
+    """Разово: на уже присланные тендеры Одесской области вешает кнопки, а тендеры, которые теперь
+    отсекаются фильтром (например, Prozorro Market), удаляет из группы."""
+    keep = deleted = buttons = 0
+    for tid, s in list(st.get("sent", {}).items()):
+        if not s.get("home") or not s.get("mid") or s.get("final"):
+            continue
+        try:
+            t = fetch_tender(tid)
+        except Exception:
+            continue
+        ok, *_ = match_tender(t, cfg)
+        if not ok:
+            r = tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": s["mid"]})
+            if r and r.get("ok"):
+                deleted += 1
+            s["final"] = True
+            s["mid"] = None
+            continue
+        keep += 1
+        s.setdefault("cat", tender_category(t, cfg)[0])
+        r = tg.call("editMessageReplyMarkup", {"chat_id": tg.chat, "message_id": s["mid"],
+                                               "reply_markup": {"inline_keyboard": vote_keyboard(s, TENDER_URL.format(s.get("tid")), "t" + tid[:16])}})
+        if r and r.get("ok"):
+            buttons += 1
+        time.sleep(0.3)
+    log(f"Обновление: оставлено {keep}, кнопки {buttons}, удалено {deleted}")
+    tg.send(f"🔄 Обновил присланные тендеры: кнопки добавлены к {buttons}, удалено {deleted} "
+            f"(запросы цены Prozorro Market и то, что теперь отсекает фильтр).")
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -764,6 +1124,13 @@ def main():
     if mode == "cleanup":
         cleanup(st, cfg, tg, os.environ.get("ARG", ""))
         save_state(st)
+        return
+    if mode == "refresh":
+        refresh(st, cfg, tg)
+        save_state(st)
+        return
+    if mode == "weekly":
+        weekly_report(st, cfg, tg, force=True)
         return
     if mode == "setup":
         tg.call("setMyCommands", {"commands": [{"command": "status", "description": "Состояние и сколько найдено"},
@@ -795,7 +1162,18 @@ def main():
     except Exception:
         log(traceback.format_exc())
         alert_once(st, tg, "queue-crash", f"🐞 Ошибка в боте тендеров:\n<code>{esc(traceback.format_exc()[-900:])}</code>", 6)
+    if (cfg.get("plans") or {}).get("enabled"):
+        try:
+            plans_feed_scan(st, cfg, min(now_ts() + 60, start + RUN_BUDGET_SEC))
+            process_plans(st, cfg, tg, start + RUN_BUDGET_SEC + 60)
+        except Exception:
+            log("Планы:", traceback.format_exc())
+            alert_once(st, tg, "plans-crash", f"🐞 Ошибка в модуле планов закупок:\n<code>{esc(traceback.format_exc()[-700:])}</code>", 12)
     reminders(st, cfg, tg)
+    try:
+        weekly_report(st, cfg, tg)
+    except Exception:
+        log("Сводка:", traceback.format_exc())
     handle_commands(st, tg)
     # сторож: лента давно не дочитывалась до конца
     cu = pz.get("caught_up_at")
