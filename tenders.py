@@ -174,6 +174,7 @@ def load_config():
         c = json.load(f)
     c["_kw"] = [(re.compile(p, re.I), label) for p, label in c["keywords"]]
     c["_ex"] = [re.compile(p, re.I) for p in c["exclude_words"]]
+    c["_cat"] = [(name, re.compile(p, re.I), bool(main)) for name, p, main in c.get("categories", [])]
     return c
 
 
@@ -360,6 +361,8 @@ def match_tender(t, cfg):
         if cfg.get("home_min_uah") and (uah or 0) < cfg["home_min_uah"]:
             return False, reasons, home, uah, "сумма ниже порога для Одесской области"
         return True, reasons, home, uah, ""
+    if cfg.get("only_home"):
+        return False, reasons, home, uah, "не Одесская область"
     if uah is None or uah < cfg["outside_min_uah"]:
         return False, reasons, home, uah, f"не Одесская область и сумма {fmt_money(uah)} меньше {fmt_money(cfg['outside_min_uah'])}"
     return True, reasons, home, uah, ""
@@ -379,13 +382,25 @@ def region_label(t):
     return ", ".join(x for x in [loc, reg] if x and x not in ("",))
 
 
-def tender_message(t, reasons, home, uah):
+def tender_category(t, cfg):
+    """Ярлык по названию (а если не нашёлся — по названию и позициям). Возвращает (ярлык, главный_ли)."""
+    head, items = tender_texts(t)
+    for text in (head, head + " " + " ".join(items)):
+        for name, rx, main in cfg.get("_cat", []):
+            if rx.search(text):
+                return name, main
+    return "📦 Другое", False
+
+
+def tender_message(t, reasons, home, uah, cfg=None):
     tid = t.get("tenderID") or t.get("id")
     pe = t.get("procuringEntity") or {}
     amount, cur, vat = tender_value(t)
     end = parse_dt((t.get("tenderPeriod") or {}).get("endDate"))
     enq = parse_dt((t.get("enquiryPeriod") or {}).get("endDate"))
-    head = "☀️ <b>Новый тендер — Одесская область</b>" if home else "☀️ <b>Новый тендер — крупный, другая область</b>"
+    cat, main = tender_category(t, cfg) if cfg else ("☀️ Тендер", False)
+    where = "Одесская область" if home else "другая область, крупный"
+    head = f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b> · {where}"
     money = fmt_money(amount, cur)
     if cur and cur != "UAH" and uah:
         money += f" (≈ {fmt_money(uah)})"
@@ -529,7 +544,7 @@ def process_queue(st, cfg, tg, deadline):
                             if end and end < datetime.now(timezone.utc):
                                 pass  # срок уже прошёл (бывает при первом запуске)
                             else:
-                                text, btn = tender_message(t, reasons, home, uah)
+                                text, btn = tender_message(t, reasons, home, uah, cfg)
                                 mid = tg.send(text, btn)
                                 if mid is None and not tg.dry:
                                     # Telegram не принял сообщение даже после повторов — пробуем в следующий запуск
@@ -558,6 +573,8 @@ def handle_update(st, cfg, tg, t):
     tid = t["id"]
     s = st["sent"].get(tid)
     if not s:
+        return
+    if cfg.get("only_home") and not s.get("home"):
         return
     status = t.get("status")
     mid = s.get("mid")
@@ -602,6 +619,8 @@ def reminders(st, cfg, tg):
     if not (8 <= hour < 21):
         return
     for tid, s in st.get("sent", {}).items():
+        if cfg.get("only_home") and not s.get("home"):
+            continue
         if s.get("reminded") or s.get("final") or s.get("st") not in ACTIVE_STATUSES:
             continue
         end = parse_dt(s.get("end"))
@@ -635,7 +654,7 @@ HELP = """<b>Бот тендеров Solaris</b>
 Ищет тендеры на СЭС, солнечные панели, инверторы, АКБ, ДБЖ и резервное питание.
 
 <b>Что присылает</b>
-☀️ Новый тендер: Одесская область — любой суммы, другие области — от 1 000 000 грн
+☀️ Новые тендеры по Одесской области (любой суммы) с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
 ⏰ Напоминание за 2 дня до конца приёма предложений

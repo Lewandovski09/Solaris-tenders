@@ -35,7 +35,7 @@ T.main()
 st = json.load(open(os.path.join(os.environ["STATE_DIR"], "state.json")))
 titles = [m[0].split("\n")[2] for m in sent_msgs]
 print("Отправлено:", len(sent_msgs)); [print("  ", x[:90]) for x in titles]
-assert len(sent_msgs) == 6, len(sent_msgs)       # 5 одесских + 1 крупный киевский
+assert len(sent_msgs) == 5, len(sent_msgs)       # только Одесская обл.: крупный киевский не приходит
 assert not st["queue"]
 # второй запуск: тендер отменили, у другого перенесли срок, по третьему итоги
 db[real[0]["id"]]["status"] = "cancelled"
@@ -71,5 +71,5 @@ for t in real:
 calls["feed"] = 0; sent_msgs.clear(); T.main(); assert not sent_msgs
 st = json.load(open(T.STATE_FILE)); assert len(st["queue"]) >= 5 and not st["sent"], (len(st["queue"]), len(st["sent"]))
 down["on"] = False; calls["feed"] = 0; T.main()
-assert len(sent_msgs) == 6, len(sent_msgs)
+assert len(sent_msgs) == 5, len(sent_msgs)
 print("Сбой Telegram: тендеры дождались следующего запуска — ОК")
