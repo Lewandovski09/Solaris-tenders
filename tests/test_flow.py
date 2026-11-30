@@ -51,3 +51,25 @@ assert "❌" in kinds and "🗓" in kinds and "🏆" in kinds and len(sent_msgs)
 # третий запуск: ничего нового — тишина
 calls["feed"] = 0; sent_msgs.clear(); T.main(); assert not sent_msgs
 print("\nВСЕ ПРОВЕРКИ ПРОШЛИ")
+
+# Telegram недоступен: тендер не теряется, уходит при следующем запуске
+import importlib, tempfile as _tf
+os.environ["STATE_DIR"] = _tf.mkdtemp()
+importlib.reload(T)
+T.http_json = fake_http_json
+T.STATE_FILE = os.path.join(os.environ["STATE_DIR"], "state.json")
+down = {"on": True}
+def flaky_send(self, text, buttons=None, chat=None, reply_to=None):
+    if down["on"]:
+        return None
+    sent_msgs.append((text, reply_to)); return len(sent_msgs)
+T.TG.send = flaky_send
+os.environ["TELEGRAM_TOKEN"] = "x"; os.environ["TELEGRAM_CHAT_ID"] = "-1"
+T.TG.call = lambda self, m, p: {"ok": True, "result": []}
+for t in real:
+    t["status"] = "active.tendering"; t.pop("awards", None)
+calls["feed"] = 0; sent_msgs.clear(); T.main(); assert not sent_msgs
+st = json.load(open(T.STATE_FILE)); assert len(st["queue"]) >= 5 and not st["sent"], (len(st["queue"]), len(st["sent"]))
+down["on"] = False; calls["feed"] = 0; T.main()
+assert len(sent_msgs) == 6, len(sent_msgs)
+print("Сбой Telegram: тендеры дождались следующего запуска — ОК")

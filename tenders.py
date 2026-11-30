@@ -531,6 +531,11 @@ def process_queue(st, cfg, tg, deadline):
                             else:
                                 text, btn = tender_message(t, reasons, home, uah)
                                 mid = tg.send(text, btn)
+                                if mid is None and not tg.dry:
+                                    # Telegram не принял сообщение даже после повторов — пробуем в следующий запуск
+                                    checked.pop(tid[:16], None)
+                                    errors += 1
+                                    continue
                                 sent[tid] = {"tid": t.get("tenderID"), "title": short(t.get("title"), 120),
                                              "end": (t.get("tenderPeriod") or {}).get("endDate"),
                                              "st": t.get("status"), "at": now_ts(), "mid": mid, "home": home,
