@@ -339,8 +339,11 @@ def proc_category(t):
     """goods / works / services. У планов поля нет — определяем по CPV: 45… работы, 50… и выше услуги."""
     if t.get("mainProcurementCategory"):
         return t["mainProcurementCategory"]
-    cpvs = [c for c, _ in tender_cpvs(t)]
+    cpvs = [c for c, _ in tender_cpvs(t) if c]
     if not cpvs:
+        # без CPV (донорские, часть коммерческих): «Procurement of … / Закупівля …» без слов о монтаже — поставка
+        if re.match(r"\s*(procurement|supply|purchase|закупівля|придбання|поставка)\b", t.get("title") or "", re.I):
+            return "goods"
         return None
     if any(c.startswith("45") for c in cpvs):
         return "works"
@@ -942,7 +945,7 @@ def match_commercial(t, cfg):
 def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     cat, main = tender_category(t, cfg)
     where = "Одесская область" if home else "другая область"
-    lines = [f"💼 <b>Коммерческий тендер</b> · {src}", f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b> · {where}"]
+    lines = [f"💼 <b>{'Донорский' if 'донор' in src else 'Коммерческий'} тендер</b> · {src}", f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b> · {where}"]
     if deadline and (deadline - datetime.now(timezone.utc)).total_seconds() < cfg.get("urgent_days", 3) * 86400:
         lines.append("⚡ Срочно: мало времени на подготовку")
     if is_deye(t, cfg):
@@ -1185,14 +1188,69 @@ def etender_scan(st, cfg, tg):
     log(f"E-Tender: страниц {pages}, найдено {found}")
 
 
+def contracts_finder_scan(st, cfg, tg):
+    """Contracts Finder (официальный реестр Великобритании): закупки донорских программ для Украины
+    (например, PFRU2 через Chemonics). Открытый OCDS API."""
+    cc = st.setdefault("contracts_finder", {})
+    seen = cc.setdefault("seen", {})
+    today = int(now_ts() // 86400)
+    since = cc.get("since") or (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    url = ("https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search?"
+           + urllib.parse.urlencode({"publishedFrom": since, "stages": "tender", "limit": 100, "keyword": "Ukraine"}))
+    started = datetime.now(timezone.utc) - timedelta(hours=2)
+    found = pages = 0
+    while url and pages < 10:
+        data = http_json(url, timeout=60)
+        pages += 1
+        for rel in data.get("releases") or []:
+            ocid = rel.get("ocid") or rel.get("id")
+            if not ocid or ocid in seen:
+                continue
+            tdr = rel.get("tender") or {}
+            blob = json.dumps(tdr, ensure_ascii=False)
+            if not re.search(r"ukrain|україн", blob, re.I):
+                seen[ocid] = today
+                continue
+            end = parse_dt((tdr.get("tenderPeriod") or {}).get("endDate"))
+            amount = (tdr.get("value") or {}).get("amount")
+            cur = (tdr.get("value") or {}).get("currency") or "GBP"
+            items = [{"description": i.get("description") or tdr.get("title"),
+                      "classification": {"id": ((i.get("classification") or {}).get("id") or "")
+                                         if re.match(r"\d{8}", str((i.get("classification") or {}).get("id") or "")) else ""}}
+                     for i in (tdr.get("items") or [])] or [{"description": tdr.get("title"), "classification": {"id": ""}}]
+            region = "Україна"
+            m = re.search(r"(Odesa|Odessa|Одес\w*)[^\"]{0,40}", blob, re.I)
+            if m:
+                region = "Одеська область (" + m.group(0)[:40] + ")"
+            t = {"title": tdr.get("title"), "description": short(tdr.get("description"), 1500), "procurementMethodType": "commercial",
+                 "value": {"amount": amount if (amount or 0) > 1 else None, "currency": cur},
+                 "procuringEntity": {"name": (rel.get("buyer") or {}).get("name"), "address": {"region": region}},
+                 "items": items}
+            nid = ocid.split("-", 2)[-1] if ocid.startswith("ocds-") else ocid
+            link = f"https://www.contractsfinder.service.gov.uk/Notice/{nid}"
+            res = send_commercial(st, cfg, tg, "cf" + nid.replace("-", ""), t, "Contracts Finder (донорская программа)", link, end,
+                                  ["🌍 Закупка донорской программы для Украины; документация обычно на английском"], ocid)
+            if res is None:
+                continue
+            seen[ocid] = today
+            found += bool(res)
+        url = ((data.get("links") or {}).get("next"))
+        time.sleep(1)
+    cc["since"] = started.strftime("%Y-%m-%dT%H:%M:%S")
+    cc["seen"] = {k: d for k, d in seen.items() if today - d <= 120}
+    log(f"Contracts Finder: страниц {pages}, найдено {found}")
+
+
 def commercial_scan(st, cfg, tg):
     cc = cfg.get("commercial") or {}
     com = st.setdefault("commercial", {})
     if now_ts() - com.get("last", 0) < cc.get("interval_min", 60) * 60:
         return
     com["last"] = now_ts()
-    names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender"}
-    for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan), ("etender", etender_scan)):
+    names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender",
+             "contracts_finder": "Contracts Finder"}
+    for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan), ("etender", etender_scan),
+                     ("contracts_finder", contracts_finder_scan)):
         if not cc.get(name):
             continue
         s = st.setdefault(name, {})

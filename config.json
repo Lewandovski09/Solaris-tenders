@@ -101,6 +101,38 @@
     [
       "(інвертор|дбж|безперебійн|сонячн|резервн).{0,60}акумулятор",
       "АКБ для резервного живлення"
+    ],
+    [
+      "\\bsolar\\b",
+      "solar (англ.)"
+    ],
+    [
+      "photovoltaic",
+      "photovoltaic (англ.)"
+    ],
+    [
+      "\\bpv\\s+(plant|station|system|modul|panel|array|power)",
+      "PV (англ.)"
+    ],
+    [
+      "\\binverters?\\b",
+      "inverter (англ.)"
+    ],
+    [
+      "energy storage|battery storage|\\bbess\\b|lithium battery|lifepo4",
+      "energy storage (англ.)"
+    ],
+    [
+      "uninterruptible power",
+      "UPS (англ.)"
+    ],
+    [
+      "back-?up power|power back-?up|emergency power supply",
+      "backup power (англ.)"
+    ],
+    [
+      "hybrid (solar|power|energy)",
+      "hybrid power (англ.)"
     ]
   ],
   "exclude_words": [
@@ -133,17 +165,17 @@
   "categories": [
     [
       "☀️ СЭС / панели",
-      "сонячн\\w*\\s+(панел|модул|фотоелектри|електростанц|станц|батаре|установ|енерг)|\\bсес\\b|\\bфес\\b|фотоелектри|фотомодул",
+      "сонячн\\w*\\s+(панел|модул|фотоелектри|електростанц|станц|батаре|установ|енерг)|\\bсес\\b|\\bфес\\b|фотоелектри|фотомодул|\\bsolar\\b|photovoltaic|\\bpv\\b",
       true
     ],
     [
       "🔋 Гибридная станция / АКБ / резервное питание",
-      "гібридн|інвертор|акумулятор|lifepo|накопич|резервн|автономн|енергостійк|енергетичн\\w* стійк",
+      "гібридн|інвертор|акумулятор|lifepo|накопич|резервн|автономн|енергостійк|енергетичн\\w* стійк|inverter|battery|energy storage|back-?up power|hybrid",
       true
     ],
     [
       "🔌 ДБЖ / UPS",
-      "\\bдбж\\b|безперебійн|\\bups\\b",
+      "\\bдбж\\b|безперебійн|\\bups\\b|uninterruptible",
       false
     ],
     [
@@ -170,7 +202,7 @@
     "min_lead_days": 10
   },
   "skip_goods": true,
-  "install_words": "монтаж|встановлен|встановит|підключен|пусконалагодж|будівництв|влаштуван|реконструкц|ремонт|під ключ",
+  "install_words": "монтаж|встановлен|встановит|підключен|пусконалагодж|будівництв|влаштуван|реконструкц|ремонт|під ключ|install|turnkey|construction|\\bepc\\b|mounting|works",
   "commercial": {
     "smarttender": false,
     "zakupivli": true,
@@ -178,6 +210,7 @@
     "main_anywhere": true,
     "zakupivli_max_pages": 12,
     "etender": true,
-    "etender_max_pages": 6
+    "etender_max_pages": 6,
+    "contracts_finder": true
   }
 }

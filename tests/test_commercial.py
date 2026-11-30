@@ -42,7 +42,17 @@ et_list = {"result": {"tender": [
 et_detail = {"result": {"regionTitle": "Одеська область", "cityTitle": "Одеса", "description": "",
                         "lots": [{"items": [{"cpv": {"code": "45310000-3", "description": "Електромонтажні роботи"}}]}]}}
 
+cf_data = {"releases": [
+    {"ocid": "ocds-b5fd17-aaaa", "buyer": {"name": "Chemonics International, Inc."},
+     "tender": {"title": "Turnkey installation of hybrid solar power plant for a hospital in Odesa", "description": "Ukraine, Odesa oblast",
+                "tenderPeriod": {"endDate": "2099-01-01T15:00:00Z"}, "value": {"amount": 1, "currency": "GBP"}}},
+    {"ocid": "ocds-b5fd17-bbbb", "buyer": {"name": "Chemonics International, Inc."},
+     "tender": {"title": "Procurement of Monocrystalline Photovoltaic Solar Modules", "description": "Ukraine",
+                "tenderPeriod": {"endDate": "2099-01-01T15:00:00Z"}}}], "links": {}}
+
 def fake_http(url, data=None, headers=None, timeout=30, retries=3):
+    if "contractsfinder" in url:
+        return json.dumps(cf_data).encode()
     if "GetTenders" in url and "e-tender" in url:
         return json.dumps(et_list if data["page"] == 1 else {"result": {"tender": []}}).encode()
     if "GetTender" in url and "e-tender" in url:
@@ -62,7 +72,8 @@ T.commercial_scan(st, cfg, T.TG())
 titles = [t.split("\n")[3] for t, _ in sent]
 for t, b in sent:
     print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
-assert len(sent) == 4, titles
+assert len(sent) == 5, titles
+assert any("Донорский" in t and "hospital in Odesa" in t for t, _ in sent)   # монтаж в Одессе — да; поставка модулей — нет
 assert any("E-Tender" in t and "Одеса" in t and "50 кВт" in t for t, _ in sent)
 assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)
 assert any("Одеська обл" in t for t, _ in sent if "гібридної" in t)
