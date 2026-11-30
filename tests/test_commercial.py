@@ -5,7 +5,7 @@ os.environ["STATE_DIR"] = tempfile.mkdtemp()
 os.environ.pop("TELEGRAM_TOKEN", None)
 import tenders as T
 
-cfg = T.load_config()
+cfg = T.load_config(); cfg["commercial"]["smarttender"] = True
 
 def st_item(i, subject, code, region):
     return {"Id": i, "Number": str(i), "Subject": subject, "InitialRate": {"Amount": 0.0},
@@ -34,7 +34,19 @@ zk_detail = """<div>Адреса:</div><div>Україна, 65000, Одеськ�
 <div>Код CPV:</div><div>45310000-3 Електромонтажні роботи</div><div>Місце доставки:</div><div>Одеська обл., Ізмаїл</div>"""
 
 sent = []
+et_list = {"result": {"tender": [
+    {"id": "e1" * 16, "number": "UA-2026-11-30-1", "title": "Монтаж сонячної електростанції 50 кВт на складі", "organizationFullName": "ТОВ Логістик",
+     "tenderEndDate": "2099-01-01T10:00:00+02:00", "isClosed": False, "publicBudget": 0, "isPaidParticipation": False},
+    {"id": "e2" * 16, "number": "UA-2026-11-30-2", "title": "Картридж Canon", "organizationFullName": "ПрАТ Х",
+     "tenderEndDate": "2099-01-01T10:00:00+02:00", "isClosed": False, "publicBudget": 0}]}}
+et_detail = {"result": {"regionTitle": "Одеська область", "cityTitle": "Одеса", "description": "",
+                        "lots": [{"items": [{"cpv": {"code": "45310000-3", "description": "Електромонтажні роботи"}}]}]}}
+
 def fake_http(url, data=None, headers=None, timeout=30, retries=3):
+    if "GetTenders" in url and "e-tender" in url:
+        return json.dumps(et_list if data["page"] == 1 else {"result": {"tender": []}}).encode()
+    if "GetTender" in url and "e-tender" in url:
+        return json.dumps(et_detail).encode()
     if "smarttender" in url:
         page = data["searchParam"]["Page"]
         return json.dumps(st_page if page == 1 else {"Tenders": []}).encode()
@@ -50,7 +62,8 @@ T.commercial_scan(st, cfg, T.TG())
 titles = [t.split("\n")[3] for t, _ in sent]
 for t, b in sent:
     print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
-assert len(sent) == 3, titles
+assert len(sent) == 4, titles
+assert any("E-Tender" in t and "Одеса" in t and "50 кВт" in t for t, _ in sent)
 assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)
 assert any("Одеська обл" in t for t, _ in sent if "гібридної" in t)
 # повторный запуск через час — без повторов

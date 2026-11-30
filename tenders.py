@@ -1113,26 +1113,99 @@ def zakupivli_scan(st, cfg, tg):
     log(f"Zakupivli.Pro: страниц {pages}, найдено {found}")
 
 
+def _walk_cpvs(obj, out):
+    if isinstance(obj, dict):
+        cpv = obj.get("cpv")
+        if isinstance(cpv, dict) and cpv.get("code"):
+            out.append((cpv["code"], cpv.get("description") or ""))
+        for v in obj.values():
+            _walk_cpvs(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_cpvs(v, out)
+    return out
+
+
+ETENDER_API = "https://biz-api.e-tender.ua/api/services/app/tender/"
+
+
+def etender_scan(st, cfg, tg):
+    cc = st.setdefault("etender", {})
+    seen = cc.setdefault("seen", {})
+    today = int(now_ts() // 86400)
+    maxp = (cfg.get("commercial") or {}).get("etender_max_pages", 6)
+    found = pages = 0
+    for page in range(1, maxp + 1):
+        body = {"page": page, "pageSize": 50, "orderColumn": "", "orderDirection": "desc", "tenderGroup": 0,
+                "searchFilter": {"searchIdentifier": None, "statuses": [], "procType": [0, 1, 2, 4, 7],
+                                 "isConditionalAgreement": False, "searchFilterCpvs": None, "edrpouOfCustomers": [],
+                                 "publishDateTimeFrom": None, "publishDateTimeTo": None, "tenderPeriodEndFrom": None,
+                                 "tenderPeriodEndTo": None, "tenderAuctionPeriodFrom": None, "tenderAuctionPeriodTo": None}}
+        data = json.loads(http(ETENDER_API + "GetTenders", data=body, timeout=40).decode("utf-8"))
+        items = ((data.get("result") or {}).get("tender")) or []
+        pages += 1
+        if not items:
+            if page == 1:
+                raise RuntimeError("E-Tender: пустой список — возможно, поменялся формат")
+            break
+        new = [x for x in items if x.get("id") not in seen]
+        for x in new:
+            tid = x["id"]
+            end = parse_dt(x.get("tenderEndDate"))
+            if x.get("isClosed") or (end and end < datetime.now(timezone.utc)):
+                seen[tid] = today
+                continue
+            if not text_hits({"title": x.get("title"), "items": [], "procuringEntity": {}}, cfg):
+                seen[tid] = today
+                continue
+            try:
+                d = (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
+            except Exception:
+                continue
+            cpvs = _walk_cpvs(d.get("lots") or [], [])
+            region = ", ".join(filter(None, [d.get("cityTitle"), d.get("regionTitle")]))
+            amount = x.get("publicBudget") or None
+            t = {"title": x.get("title"), "description": d.get("description"), "procurementMethodType": "commercial",
+                 "value": {"amount": amount, "currency": x.get("publicBudgetCurrencyCode") or "UAH"},
+                 "procuringEntity": {"name": x.get("organizationFullName"), "address": {"region": region}},
+                 "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])]}
+            url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
+            res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
+                                  ["🆓 Участие для поставщиков бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
+                                  x.get("number") or tid)
+            if res is None:
+                continue
+            seen[tid] = today
+            found += bool(res)
+            time.sleep(0.5)
+        if not new:
+            break
+        time.sleep(0.5)
+    cc["seen"] = {k: d for k, d in seen.items() if today - d <= 90}
+    log(f"E-Tender: страниц {pages}, найдено {found}")
+
+
 def commercial_scan(st, cfg, tg):
     cc = cfg.get("commercial") or {}
     com = st.setdefault("commercial", {})
     if now_ts() - com.get("last", 0) < cc.get("interval_min", 60) * 60:
         return
     com["last"] = now_ts()
-    for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan)):
+    names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender"}
+    for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan), ("etender", etender_scan)):
         if not cc.get(name):
             continue
         s = st.setdefault(name, {})
         try:
             fn(st, cfg, tg)
             if s.get("fails", 0) >= 3:
-                tg.send(f"✅ {'SmartTender' if name == 'smarttender' else 'Zakupivli.Pro'}: коммерческие тендеры снова загружаются.")
+                tg.send(f"✅ {names[name]}: коммерческие тендеры снова загружаются.")
             s["fails"] = 0
         except Exception as e:
             s["fails"] = s.get("fails", 0) + 1
             log(name, traceback.format_exc())
             if s["fails"] >= 3:
-                alert_once(st, tg, name + "-down", f"⚠️ {'SmartTender' if name == 'smarttender' else 'Zakupivli.Pro'}: коммерческие тендеры не загружаются {s['fails']} раз подряд ({esc(str(e)[:200])}). Prozorro работает как обычно.", 24)
+                alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: коммерческие тендеры не загружаются {s['fails']} раз подряд ({esc(str(e)[:200])}). Prozorro работает как обычно.", 24)
 
 
 # ---------------------------------------------------------------- еженедельная сводка
@@ -1215,13 +1288,13 @@ HELP = """<b>Бот тендеров Solaris</b>
 
 <b>Что присылает</b>
 ☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Чистая поставка товара без монтажа не присылается
-💼 Коммерческие тендеры частных компаний с SmartTender и Zakupivli.Pro (участие бесплатное): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
+💼 Коммерческие тендеры частных компаний с Zakupivli.Pro и E-Tender (участие бесплатное): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
 📅 Планы закупок: тендера ещё нет, а заказчик уже запланировал СЭС или резервное питание — можно прийти заранее
 📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, что взяли в работу
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
 
-<b>Откуда</b>: Prozorro — все государственные закупки Украины; SmartTender и Zakupivli.Pro — коммерческие тендеры (раз в час).
+<b>Откуда</b>: Prozorro — все государственные закупки Украины; Zakupivli.Pro и E-Tender — коммерческие тендеры частных компаний (раз в час).
 Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
 
 <b>Кнопки под тендером</b>
@@ -1420,6 +1493,8 @@ def main():
         tg.send("⚙️ Меню бота обновлено.")
         return
 
+    if mode == "commercial":  # проверить коммерческие площадки сейчас, не дожидаясь часа
+        st.setdefault("commercial", {})["last"] = 0
     handle_commands(st, tg)
     if tg.token and not tg.chat:
         # айди группы ещё не задан: только отвечаем на /id, тендеры не трогаем, чтобы не «потерять» их
