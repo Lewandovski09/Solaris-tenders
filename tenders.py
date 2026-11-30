@@ -389,6 +389,8 @@ def match_tender(t, cfg):
         return True, reasons, home, uah, ""
     if cfg.get("only_home"):
         return False, reasons, home, uah, "не Одесская область"
+    if not cfg.get("outside_min_uah"):
+        return True, reasons, home, uah, ""
     if uah is None or uah < cfg["outside_min_uah"]:
         return False, reasons, home, uah, f"не Одесская область и сумма {fmt_money(uah)} меньше {fmt_money(cfg['outside_min_uah'])}"
     return True, reasons, home, uah, ""
@@ -497,13 +499,13 @@ def vote_keyboard(s, url, key):
         names = v.get(act) or []
         label = VOTE_LABELS[act] + (": " + ", ".join(names) if names else "")
         row.append({"text": short(label, 40), "callback_data": f"v:{act}:{key}"})
-    open_text = "Открыть план" if key.startswith("p") else "Открыть в Prozorro"
+    open_text = {"p": "Открыть план", "c": "Открыть на площадке"}.get(key[:1], "Открыть в Prozorro")
     return [[{"text": open_text, "url": url}], row]
 
 
 def find_by_key(st, key):
     kind, pref = key[:1], key[1:]
-    store = st.get("plans_sent", {}) if kind == "p" else st.get("sent", {})
+    store = {"p": st.get("plans_sent", {}), "c": st.get("comm_sent", {})}.get(kind, st.get("sent", {}))
     for k, rec in store.items():
         if k.startswith(pref):
             return k, rec
@@ -538,7 +540,7 @@ def handle_vote(st, tg, cq):
             note = "Отмечено: " + VOTE_LABELS[act]
     else:
         note = "Эта кнопка больше не используется"
-    url = (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
+    url = rec.get("url") or (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
     tg.call("editMessageReplyMarkup", {"chat_id": (msg.get("chat") or {}).get("id") or tg.chat,
                                        "message_id": msg.get("message_id") or rec.get("mid"),
                                        "reply_markup": {"inline_keyboard": vote_keyboard(rec, url, key)}})
@@ -754,6 +756,7 @@ def prune(st):
     cut = now_ts() - SENT_KEEP_DAYS * 86400
     st["sent"] = {k: v for k, v in st.get("sent", {}).items() if v.get("at", 0) > cut}
     st["stats"] = {k: v for k, v in st.get("stats", {}).items() if today - int(k) <= 60}
+    st["comm_sent"] = {k: v for k, v in st.get("comm_sent", {}).items() if v.get("at", 0) > now_ts() - 120 * 86400}
     st["pchecked"] = {k: d for k, d in st.get("pchecked", {}).items() if today - d <= 120}
     st["plans_sent"] = {k: v for k, v in st.get("plans_sent", {}).items() if v.get("at", 0) > now_ts() - 365 * 86400}
     if len(st.get("pqueue", {})) > 60000:
@@ -899,6 +902,239 @@ def process_plans(st, cfg, tg, deadline):
     log(f"Планы: обработано {done}, найдено {found}, осталось {len(q)}")
 
 
+# ---------------------------------------------------------------- коммерческие тендеры (SmartTender, Zakupivli.Pro)
+
+UA_MONTHS = {"січ": 1, "лют": 2, "бер": 3, "квіт": 4, "трав": 5, "черв": 6, "лип": 7, "серп": 8,
+             "вер": 9, "жовт": 10, "лист": 11, "груд": 12}
+
+
+def parse_ua_date(s):
+    """«8 груд. 11:00» → datetime (Киев). Год — ближайший, чтобы дата не была в далёком прошлом."""
+    m = re.search(r"(\d{1,2})\s+([а-яіїє]+)\.?\s+(\d{1,2}):(\d{2})", s or "", re.I)
+    if not m:
+        return None
+    mon = next((v for k, v in UA_MONTHS.items() if m.group(2).lower().startswith(k)), None)
+    if not mon:
+        return None
+    now = datetime.now(KYIV)
+    year = now.year + (1 if mon < now.month - 1 else 0)
+    try:
+        return datetime(year, mon, int(m.group(1)), int(m.group(3)), int(m.group(4)), tzinfo=KYIV)
+    except ValueError:
+        return None
+
+
+def match_commercial(t, cfg):
+    """Как match_tender, но правило по региону своё: Одесская область — всё подходящее,
+    другие области — только главные категории (СЭС, гибридные станции, АКБ)."""
+    c2 = dict(cfg, only_home=False, outside_min_uah=0, skip_method_types=[])
+    ok, reasons, home, uah, why = match_tender(t, c2)
+    if not ok:
+        return False, reasons, home, uah, why
+    if home:
+        return True, reasons, home, uah, ""
+    cat, main = tender_category(t, cfg)
+    if (cfg.get("commercial") or {}).get("main_anywhere") and main:
+        return True, reasons, home, uah, ""
+    return False, reasons, home, uah, "коммерческий, не Одесская область и не главная категория"
+
+
+def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
+    cat, main = tender_category(t, cfg)
+    where = "Одесская область" if home else "другая область"
+    lines = [f"💼 <b>Коммерческий тендер</b> · {src}", f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b> · {where}"]
+    if deadline and (deadline - datetime.now(timezone.utc)).total_seconds() < cfg.get("urgent_days", 3) * 86400:
+        lines.append("⚡ Срочно: мало времени на подготовку")
+    if is_deye(t, cfg):
+        lines.append("🟢 Deye — наше оборудование")
+    pe = t.get("procuringEntity") or {}
+    amount, cur, _ = tender_value(t)
+    lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
+              f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"]
+    reg = region_label(t)
+    if reg:
+        lines.append(f"📍 {esc(short(reg, 150))}")
+    if not home:
+        lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
+    lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
+    if PROC_CATEGORY.get(proc_category(t)):
+        lines.append(PROC_CATEGORY[proc_category(t)])
+    lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
+    lines += extra
+    lines += ["", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
+    return "\n".join(lines)
+
+
+def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
+    ok, reasons, home, uah, why = match_commercial(t, cfg)
+    if not ok:
+        return False
+    if deadline and deadline < datetime.now(timezone.utc):
+        return False
+    text = commercial_message(t, src, url, reasons, home, deadline, extra + [f"🆔 {esc(ident)}"], cfg)
+    mid = tg.send(text, vote_keyboard({}, url, "c" + key[:16]))
+    if mid is None and not tg.dry:
+        return None  # повторим в следующий раз
+    st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 120), "at": now_ts(),
+                                          "mid": mid, "cat": tender_category(t, cfg)[0], "home": home,
+                                          "url": url, "src": src, "end": deadline.isoformat() if deadline else None}
+    return True
+
+
+def smarttender_scan(st, cfg, tg):
+    cc = st.setdefault("smarttender", {})
+    seen = cc.setdefault("seen", {})
+    today = int(now_ts() // 86400)
+    found = pages = 0
+    for page in range(1, 60):
+        body = {"searchParam": {"Page": page, "TradeSegment": 1, "TenderMode": 1, "ParticipationStatus": 1,
+                                "AddressSearchTypes": [1]}}
+        data = json.loads(http("https://smarttender.biz/CommercialTrades/GetTenders/", data=body,
+                               headers={"Content-Type": "application/json"}, timeout=40).decode("utf-8"))
+        items = data.get("Tenders") or []
+        pages += 1
+        for x in items:
+            key = "st" + str(x.get("Id"))
+            if key in seen:
+                continue
+            org = x.get("Organizer") or {}
+            cls = x.get("Classification") or {}
+            amount = ((x.get("InitialRate") or {}).get("Amount")) or None
+            t = {"title": x.get("Subject"), "procurementMethodType": "commercial",
+                 "value": {"amount": amount, "currency": "UAH"},
+                 "procuringEntity": {"name": org.get("Title"), "address": {"region": (org.get("Address") or {}).get("RegionTitle")}},
+                 "items": [{"description": x.get("Subject"), "classification": {"id": cls.get("Code") or ""}}]}
+            end = None
+            try:
+                end = datetime.fromisoformat((x.get("TenderingPeriod") or {}).get("DateEnd")).replace(tzinfo=KYIV)
+            except Exception:
+                pass
+            url = f"https://smarttender.biz/komertsiyni-torgy/{x.get('Id')}/"
+            extra = [f"📋 {esc((x.get('BiddingTypeInfo') or {}).get('Title') or '')}", "🆓 Участие для поставщиков бесплатное"]
+            r = send_commercial(st, cfg, tg, key, t, "SmartTender", url, end, extra, f"SmartTender №{x.get('Number')}")
+            if r is None:
+                continue
+            seen[key] = today
+            found += bool(r)
+        if len(items) < 20:
+            break
+        time.sleep(0.5)
+    cc["seen"] = {k: d for k, d in seen.items() if today - d <= 90}
+    log(f"SmartTender: страниц {pages}, найдено {found}")
+
+
+def zakupivli_parse_list(html_text):
+    out = []
+    for chunk in html_text.split('<li class="zkb-list__row')[1:]:
+        m_id = re.search(r"ID:\s*<span[^>]*>\s*(R-UA-[\w-]+)", chunk)
+        m_t = re.search(r'class="zkb-list__heading[^"]*"\s+href="([^"]+)"[^>]*>\s*<span[^>]*>(.*?)</span>', chunk, re.S)
+        if not (m_id and m_t):
+            continue
+        m_c = re.search(r'zkb-company-bubble[^>]*aria-label="([^"]*)"', chunk)
+        m_p = re.search(r"Прийом пропозицій</span>\s*<div>\s*(.*?)\s*</div>", chunk, re.S)
+        m_v = re.search(r'zkb-list__price-value">\s*([^<]*?)\s*</p>', chunk)
+        amount = None
+        if m_v and re.search(r"\d", m_v.group(1)):
+            try:
+                amount = float(re.sub(r"[^\d,]", "", m_v.group(1)).replace(",", "."))
+            except ValueError:
+                pass
+        end = None
+        if m_p and "–" in m_p.group(1):
+            end = parse_ua_date(m_p.group(1).split("–")[-1])
+        out.append({"id": m_id.group(1).strip(), "url": html.unescape(m_t.group(1)),
+                    "title": html.unescape(re.sub(r"\s+", " ", m_t.group(2))).strip(),
+                    "company": html.unescape(m_c.group(1)) if m_c else "", "amount": amount, "end": end})
+    return out
+
+
+def zakupivli_parse_detail(html_text):
+    txt = re.sub(r"<[^>]+>", "\n", html_text)
+    txt = html.unescape(re.sub(r"[ \t]+", " ", txt))
+    lines = [l.strip() for l in txt.split("\n") if l.strip()]
+    addr, cpvs, places = "", [], []
+    for i, l in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if l == "Адреса:" and not addr:
+            addr = nxt
+        elif l == "Код CPV:":
+            m = re.match(r"(\d{8}-\d)", nxt)
+            if m:
+                cpvs.append(m.group(1))
+        elif l == "Місце доставки:":
+            places.append(nxt)
+    return {"address": addr, "cpvs": cpvs, "places": places}
+
+
+def zakupivli_scan(st, cfg, tg):
+    cc = st.setdefault("zakupivli", {})
+    seen = cc.setdefault("seen", {})
+    today = int(now_ts() // 86400)
+    maxp = (cfg.get("commercial") or {}).get("zakupivli_max_pages", 12)
+    found = pages = 0
+    for page in range(1, maxp + 1):
+        raw = http(f"https://zakupivli.pro/commercial/tenders?p={page}", headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
+        rows = zakupivli_parse_list(raw)
+        pages += 1
+        if not rows:
+            if page == 1:
+                raise RuntimeError("Zakupivli.Pro: список пуст — возможно, поменялась разметка сайта")
+            break
+        new = [r for r in rows if r["id"] not in seen]
+        for r in new:
+            pre = {"title": r["title"], "items": [], "procuringEntity": {}}
+            if not text_hits(pre, cfg):
+                seen[r["id"]] = today  # по названию не наше — детали не грузим
+                continue
+            try:
+                d = zakupivli_parse_detail(http(r["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+            except Exception:
+                continue
+            region = " ".join([d["address"]] + d["places"])
+            t = {"title": r["title"], "procurementMethodType": "commercial",
+                 "value": {"amount": r["amount"], "currency": "UAH"},
+                 "procuringEntity": {"name": r["company"], "address": {"region": short(d["address"], 120)}},
+                 "items": [{"description": r["title"], "classification": {"id": c},
+                            "deliveryAddress": {"region": p}} for c, p in
+                           zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))]}
+            if any(w in region.lower() for w in cfg["home_region_words"]):
+                t["procuringEntity"]["address"]["region"] = short(region, 150)
+            res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
+                                  ["🆓 Участие для поставщиков бесплатное"], r["id"])
+            if res is None:
+                continue
+            seen[r["id"]] = today
+            found += bool(res)
+            time.sleep(0.5)
+        if not new:
+            break  # дошли до уже просмотренных
+        time.sleep(0.5)
+    cc["seen"] = {k: d for k, d in seen.items() if today - d <= 90}
+    log(f"Zakupivli.Pro: страниц {pages}, найдено {found}")
+
+
+def commercial_scan(st, cfg, tg):
+    cc = cfg.get("commercial") or {}
+    com = st.setdefault("commercial", {})
+    if now_ts() - com.get("last", 0) < cc.get("interval_min", 60) * 60:
+        return
+    com["last"] = now_ts()
+    for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan)):
+        if not cc.get(name):
+            continue
+        s = st.setdefault(name, {})
+        try:
+            fn(st, cfg, tg)
+            if s.get("fails", 0) >= 3:
+                tg.send(f"✅ {'SmartTender' if name == 'smarttender' else 'Zakupivli.Pro'}: коммерческие тендеры снова загружаются.")
+            s["fails"] = 0
+        except Exception as e:
+            s["fails"] = s.get("fails", 0) + 1
+            log(name, traceback.format_exc())
+            if s["fails"] >= 3:
+                alert_once(st, tg, name + "-down", f"⚠️ {'SmartTender' if name == 'smarttender' else 'Zakupivli.Pro'}: коммерческие тендеры не загружаются {s['fails']} раз подряд ({esc(str(e)[:200])}). Prozorro работает как обычно.", 24)
+
+
 # ---------------------------------------------------------------- еженедельная сводка
 
 def weekly_report(st, cfg, tg, force=False):
@@ -918,7 +1154,8 @@ def weekly_report(st, cfg, tg, force=False):
     new_t = [v for v in sent if v.get("at", 0) > t7]
     new_p = [v for v in plans if v.get("at", 0) > t7]
     lines = [f"📈 <b>Неделя по тендерам Одесской области</b> ({(now - timedelta(days=7)).strftime('%d.%m')}–{now.strftime('%d.%m')})", ""]
-    lines.append(f"Найдено: тендеров {len(new_t)}, планов закупок {len(new_p)}")
+    new_c = [v for v in st.get("comm_sent", {}).values() if v.get("at", 0) > t7]
+    lines.append(f"Найдено: тендеров Prozorro {len(new_t)}, коммерческих {len(new_c)}, планов закупок {len(new_p)}")
     cats = {}
     for v in new_t:
         cats[v.get("cat") or "📦 Другое"] = cats.get(v.get("cat") or "📦 Другое", 0) + 1
@@ -952,7 +1189,7 @@ def weekly_report(st, cfg, tg, force=False):
         if discs:
             lines.append(f"Средняя цена победителя: {sum(discs) / len(discs) * 100:+.0f}% к ожидаемой стоимости")
     # работа команды
-    allrec = sent + plans
+    allrec = sent + plans + list(st.get("comm_sent", {}).values())
     votes = [v.get("votes") or {} for v in allrec if v.get("at", 0) > t7]
     y = sum(1 for v in votes if v.get("y"))
     n = sum(1 for v in votes if v.get("n"))
@@ -978,12 +1215,13 @@ HELP = """<b>Бот тендеров Solaris</b>
 
 <b>Что присылает</b>
 ☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Чистая поставка товара без монтажа не присылается
+💼 Коммерческие тендеры частных компаний с SmartTender и Zakupivli.Pro (участие бесплатное): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
 📅 Планы закупок: тендера ещё нет, а заказчик уже запланировал СЭС или резервное питание — можно прийти заранее
 📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, что взяли в работу
 🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
 🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
 
-<b>Откуда</b>: Prozorro — все государственные закупки Украины.
+<b>Откуда</b>: Prozorro — все государственные закупки Украины; SmartTender и Zakupivli.Pro — коммерческие тендеры (раз в час).
 Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
 
 <b>Кнопки под тендером</b>
@@ -1125,6 +1363,7 @@ def purge(st, cfg, tg):
         return
     keep = {v["mid"] for v in st.get("sent", {}).values() if v.get("mid") and not v.get("final")}
     keep |= {v["mid"] for v in st.get("plans_sent", {}).values() if v.get("mid")}
+    keep |= {v["mid"] for v in st.get("comm_sent", {}).values() if v.get("mid")}
     known = [v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if v.get("mid")]
     lo = max(1, min(known) - 30) if known else 1
     hi = tg.send(HELP)  # свежая памятка — верхняя граница, её не трогаем
@@ -1211,6 +1450,10 @@ def main():
         except Exception:
             log("Планы:", traceback.format_exc())
             alert_once(st, tg, "plans-crash", f"🐞 Ошибка в модуле планов закупок:\n<code>{esc(traceback.format_exc()[-700:])}</code>", 12)
+    try:
+        commercial_scan(st, cfg, tg)
+    except Exception:
+        log("Коммерческие:", traceback.format_exc())
     reminders(st, cfg, tg)
     try:
         weekly_report(st, cfg, tg)

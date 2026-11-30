@@ -1,0 +1,68 @@
+"""Коммерческие тендеры: разбор SmartTender (JSON) и Zakupivli.Pro (HTML), правило по региону."""
+import json, os, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["STATE_DIR"] = tempfile.mkdtemp()
+os.environ.pop("TELEGRAM_TOKEN", None)
+import tenders as T
+
+cfg = T.load_config()
+
+def st_item(i, subject, code, region):
+    return {"Id": i, "Number": str(i), "Subject": subject, "InitialRate": {"Amount": 0.0},
+            "Organizer": {"Title": "ТОВ Тест", "Address": {"RegionTitle": region}},
+            "Classification": {"Code": code}, "TenderingPeriod": {"DateEnd": "2099-01-01T10:00:00"},
+            "BiddingTypeInfo": {"Title": "Відкритий тендер на закупівлю"}}
+
+st_page = {"Tenders": [
+    st_item(1, "Виконання робіт під ключ: мережева СЕС 80 кВт", "45310000-3", "Київська область"),         # главная категория, Киев → да
+    st_item(2, "Щітка телескопічна для очищення панелей СЕС", "39224300-1", "Київська область"),           # товар без монтажа → нет
+    st_item(3, "Технічне обслуговування генераторів", "50532300-6", "Київська область"),                   # генератор не в Одессе → нет
+    st_item(4, "Підключення резервного живлення (генератор) на складі", "45310000-3", "Одеська область"),  # Одесса → да
+    st_item(5, "Склоочисники до тепловозів", "34630000-2", "Дніпропетровська область"),                    # не наше
+]}
+
+li = '''<li class="zkb-list__row qa_purchase_list"> <div class="zkb-list__id-line"><p> ID: <span class="h-select-all"> {id} </span></p></div>
+<h3><a class="zkb-list__heading qa_title_link" href="https://zakupivli.pro/commercial/tenders/{lid}" data-x="1"> <span class="js-show-split-text"> {title} </span> </a></h3>
+<button type="button" class="zkb-company-bubble h-button-reset js-bubble__toggle" aria-label="{company}">x</button>
+<div class="zkb-list__date-item"><span class="h-color-grey">Прийом пропозицій</span> <div> 30 лист. 20:51 – 8 груд. 11:00 </div></div>
+<p class="zkb-list__price-value"> {price} </p></li>'''
+zk_list = "".join([
+    li.format(id="R-UA-2026-11-30-1000201-k", lid="r-ua-2026-11-30-1000201-k", title="Встановлення гібридної сонячної електростанції 30 кВт", company="ТОВ Агро", price="2 450 000,00 грн"),
+    li.format(id="R-UA-2026-11-30-1000202-k", lid="r-ua-2026-11-30-1000202-k", title="Закупівля води бутильованої", company="ТОВ ДТЕК", price="не визначено"),
+])
+zk_detail = """<div>Адреса:</div><div>Україна, 65000, Одеська обл., м. Одеса, вул. Тестова 1</div>
+<div>Код CPV:</div><div>45310000-3 Електромонтажні роботи</div><div>Місце доставки:</div><div>Одеська обл., Ізмаїл</div>"""
+
+sent = []
+def fake_http(url, data=None, headers=None, timeout=30, retries=3):
+    if "smarttender" in url:
+        page = data["searchParam"]["Page"]
+        return json.dumps(st_page if page == 1 else {"Tenders": []}).encode()
+    if "commercial/tenders?p=" in url:
+        return (zk_list if url.endswith("p=1") else "").encode()
+    if "commercial/tenders/" in url:
+        return zk_detail.encode()
+    raise RuntimeError(url)
+T.http = fake_http
+T.TG.send = lambda self, text, buttons=None, chat=None, reply_to=None: sent.append((text, buttons)) or len(sent)
+st = {}
+T.commercial_scan(st, cfg, T.TG())
+titles = [t.split("\n")[3] for t, _ in sent]
+for t, b in sent:
+    print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
+assert len(sent) == 3, titles
+assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)
+assert any("Одеська обл" in t for t, _ in sent if "гібридної" in t)
+# повторный запуск через час — без повторов
+st["commercial"]["last"] = 0; sent.clear(); T.commercial_scan(st, cfg, T.TG()); assert not sent
+# кнопки работают для коммерческих
+key = next(iter(st["comm_sent"]))
+class G:
+    chat = "-1"
+    calls = []
+    def call(self, m, p, quiet=False): self.calls.append((m, p)); return {"ok": True}
+g = G()
+T.handle_vote(st, g, {"id": "1", "data": f"v:y:c{key[:16]}", "from": {"first_name": "Георгий"}, "message": {"chat": {"id": -1}, "message_id": 3}})
+kb = [p for m, p in g.calls if m == "editMessageReplyMarkup"][0]["reply_markup"]["inline_keyboard"]
+assert kb[0][0]["url"].startswith("https://") and "Георгий" in kb[1][0]["text"], kb
+print("\nКоммерческие тендеры — ОК")
