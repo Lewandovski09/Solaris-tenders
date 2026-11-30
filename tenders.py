@@ -714,6 +714,34 @@ def handle_commands(st, tg):
             tg.send(status_text(st))
 
 
+def cleanup(st, cfg, tg, extra_ids):
+    """Удаляет из группы сообщения о тендерах других областей (если only_home) и о тендерах
+    из списка extra_ids (id Prozorro через запятую). Telegram даёт боту удалять свои сообщения
+    только первые 48 часов."""
+    extra = {x.strip() for x in extra_ids.split(",") if x.strip()}
+    victims = {tid: s for tid, s in st.get("sent", {}).items()
+               if (cfg.get("only_home") and not s.get("home")) or tid in extra}
+    mids = [s["mid"] for s in victims.values() if s.get("mid")]
+    deleted = 0
+    for i in range(0, len(mids), 100):
+        chunk = mids[i:i + 100]
+        r = tg.call("deleteMessages", {"chat_id": tg.chat, "message_ids": chunk})
+        if r and r.get("ok"):
+            deleted += len(chunk)
+            continue
+        for m in chunk:  # по одному, если пачкой не вышло
+            r = tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": m})
+            if r and r.get("ok"):
+                deleted += 1
+            time.sleep(0.05)
+    for tid in victims:
+        st["sent"][tid]["final"] = True
+        st["sent"][tid]["mid"] = None
+    log(f"Очистка: отмечено {len(victims)}, удалено сообщений {deleted} из {len(mids)}")
+    tg.send(f"🧹 Удалил {deleted} сообщений о ненужных тендерах (другие области и ложные срабатывания)."
+            + ("" if deleted == len(mids) else f" Не удалось удалить {len(mids) - deleted} — Telegram не даёт боту удалять сообщения старше 48 часов, их можно удалить вручную."))
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -732,6 +760,10 @@ def main():
         return
     if mode == "status":
         tg.send(status_text(st))
+        return
+    if mode == "cleanup":
+        cleanup(st, cfg, tg, os.environ.get("ARG", ""))
+        save_state(st)
         return
     if mode == "setup":
         tg.call("setMyCommands", {"commands": [{"command": "status", "description": "Состояние и сколько найдено"},

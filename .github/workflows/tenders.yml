@@ -9,7 +9,10 @@ on:
         description: "check — проверка, test — тестовое сообщение, help — памятка, status — состояние, setup — меню бота"
         default: check
         type: choice
-        options: [check, test, help, status, setup]
+        options: [check, test, help, status, setup, cleanup]
+      arg:
+        description: "Для cleanup: id тендеров Prozorro через запятую, которые тоже удалить"
+        default: ""
 
 permissions:
   contents: write
@@ -42,10 +45,11 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATE_DIR: state
+          ARG: ${{ github.event.inputs.arg }}
         run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
 
       - name: Сохранить память бота
-        if: success() && (github.event.inputs.mode || 'check') == 'check'
+        if: success() && contains(fromJSON('["check","cleanup"]'), github.event.inputs.mode || 'check')
         run: |
           cd state
           git init -q
