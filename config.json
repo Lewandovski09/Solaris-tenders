@@ -172,7 +172,7 @@
   "skip_goods": true,
   "install_words": "монтаж|встановлен|встановит|підключен|пусконалагодж|будівництв|влаштуван|реконструкц|ремонт|під ключ",
   "commercial": {
-    "smarttender": true,
+    "smarttender": false,
     "zakupivli": true,
     "interval_min": 60,
     "main_anywhere": true,
