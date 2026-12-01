@@ -1013,7 +1013,7 @@ def smarttender_scan(st, cfg, tg):
             except Exception:
                 pass
             url = f"https://smarttender.biz/komertsiyni-torgy/{x.get('Id')}/"
-            extra = [f"📋 {esc((x.get('BiddingTypeInfo') or {}).get('Title') or '')}", "🆓 Участие для поставщиков бесплатное"]
+            extra = [f"📋 {esc((x.get('BiddingTypeInfo') or {}).get('Title') or '')}", "🆓 Участие бесплатное"]
             r = send_commercial(st, cfg, tg, key, t, "SmartTender", url, end, extra, f"SmartTender №{x.get('Number')}")
             if r is None:
                 continue
@@ -1103,7 +1103,7 @@ def zakupivli_scan(st, cfg, tg):
             if any(w in region.lower() for w in cfg["home_region_words"]):
                 t["procuringEntity"]["address"]["region"] = short(region, 150)
             res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
-                                  ["🆓 Участие для поставщиков бесплатное"], r["id"])
+                                  ["🆓 Участие бесплатное"], r["id"])
             if res is None:
                 continue
             seen[r["id"]] = today
@@ -1174,7 +1174,7 @@ def etender_scan(st, cfg, tg):
                  "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])]}
             url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
             res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
-                                  ["🆓 Участие для поставщиков бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
+                                  ["🆓 Участие бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
                                   x.get("number") or tid)
             if res is None:
                 continue
@@ -1284,10 +1284,15 @@ def weekly_report(st, cfg, tg, force=False):
     plans = list(st.get("plans_sent", {}).values())
     new_t = [v for v in sent if v.get("at", 0) > t7]
     new_p = [v for v in plans if v.get("at", 0) > t7]
-    lines = [f"📈 <b>Неделя по тендерам Одесской области</b> ({(now - timedelta(days=7)).strftime('%d.%m')}–{now.strftime('%d.%m')})", ""]
+    lines = [f"📈 <b>Неделя по тендерам</b> ({(now - timedelta(days=7)).strftime('%d.%m')}–{now.strftime('%d.%m')})", ""]
     new_c = [v for v in st.get("comm_sent", {}).values() if v.get("at", 0) > t7]
-    lines.append(f"Найдено: тендеров Prozorro {len(new_t)}, коммерческих {len(new_c)}, планов закупок {len(new_p)}")
     cats = {}
+    if cfg.get("prozorro_enabled", True):
+        lines.append(f"Найдено: тендеров Prozorro {len(new_t)}, коммерческих {len(new_c)}, планов закупок {len(new_p)}")
+    else:
+        lines.append(f"Найдено коммерческих и донорских тендеров: {len(new_c)}")
+        for v in new_c:
+            cats[v.get("cat") or "📦 Другое"] = cats.get(v.get("cat") or "📦 Другое", 0) + 1
     for v in new_t:
         cats[v.get("cat") or "📦 Другое"] = cats.get(v.get("cat") or "📦 Другое", 0) + 1
     for c, n in sorted(cats.items(), key=lambda x: -x[1]):
@@ -1342,29 +1347,26 @@ def weekly_report(st, cfg, tg, force=False):
 
 HELP = """<b>Бот тендеров Solaris</b>
 
-Ищет тендеры на СЭС, солнечные панели, инверторы, АКБ, ДБЖ и резервное питание.
+Ищет коммерческие и донорские тендеры на СЭС, солнечные панели, инверторы, АКБ и резервное питание. Государственные тендеры Prozorro не присылает.
 
 <b>Что присылает</b>
-☀️ Новые тендеры по Одесской области с ярлыком категории; 🔥 — СЭС, панели, гибридные станции и АКБ; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Чистая поставка товара без монтажа не присылается
-💼 Коммерческие тендеры частных компаний с Zakupivli.Pro и E-Tender (участие бесплатное): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
-📅 Планы закупок: тендера ещё нет, а заказчик уже запланировал СЭС или резервное питание — можно прийти заранее
-📈 По понедельникам — сводка недели: что нашли, кто выиграл и по какой цене, что взяли в работу
-🗓 Перенос срока, ❌ отмена, ⚪ не состоялся
-🏆 Итоги: кто победил и за сколько (видно цены конкурентов)
-
-<b>Откуда</b>: Prozorro — все государственные закупки Украины; Zakupivli.Pro и E-Tender — коммерческие тендеры частных компаний (раз в час).
-Проверка — каждые 15 минут, новые тендеры приходят с задержкой до ~30 минут.
+💼 Коммерческие тендеры частных компаний (Zakupivli.Pro, E-Tender): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
+💼 Донорские тендеры для Украины (Contracts Finder)
+🔥 — СЭС и гибридные станции; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Поставка без монтажа не присылается
+📈 По понедельникам — сводка недели
 
 <b>Кнопки под тендером</b>
 👍 Берём — участвуем, на кнопке видно, кто нажал
 👎 Не наше — не подходит; по этим отметкам видно, что убрать из фильтра
 Нажатие ещё раз снимает отметку. Бот обрабатывает кнопки при следующей проверке — до 15 минут.
 
+Площадки проверяются раз в час.
+
 <b>Команды</b>
 /status — как работает бот, сколько найдено
 /help — эта памятка
 
-Фильтры (коды CPV, слова, пороги) — файл <code>config.json</code> в репозитории."""
+Фильтры — файл <code>config.json</code> в репозитории."""
 
 
 def status_text(st):
@@ -1511,6 +1513,47 @@ def purge(st, cfg, tg):
     log(f"Чистка: номера {lo}–{hi - 1}, оставлено {len(keep)}, удалено {deleted}")
 
 
+def purge_gov(st, cfg, tg):
+    """Удаляет из группы всё по государственным тендерам Prozorro (карточки, планы, ответы, итоги)
+    и служебные сообщения; оставляет только карточки коммерческих и донорских тендеров.
+    Только если бот не администратор (иначе по диапазону номеров можно задеть сообщения людей)."""
+    me = tg.call("getMe", {})
+    bot_id = ((me or {}).get("result") or {}).get("id")
+    mem = tg.call("getChatMember", {"chat_id": tg.chat, "user_id": bot_id}) if bot_id else None
+    info = (mem or {}).get("result") or {}
+    if not info or info.get("status") in ("administrator", "creator"):
+        tg.send("⚠️ Не стал чистить группу: бот — администратор и мог бы удалить сообщения людей. Уберите у бота права администратора и повторите.")
+        return
+    keep = {v["mid"] for v in st.get("comm_sent", {}).values() if v.get("mid")}
+    gov = {v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if v.get("mid")}
+    known = list(gov | keep)
+    lo = max(1, min(known) - 30) if known else 1
+    hi = tg.send(HELP)  # свежая памятка — верхняя граница, её не трогаем
+    if not hi:
+        return
+    deleted, gov_left = 0, 0
+    for m in range(lo, hi):
+        if m in keep:
+            continue
+        r = tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": m}, quiet=True)
+        if r and r.get("ok"):
+            deleted += 1
+        elif m in gov:
+            gov_left += 1
+        time.sleep(0.04)
+    for store in ("sent", "plans_sent"):
+        for v in st.get(store, {}).values():
+            v["final"] = True
+            v["mid"] = None
+    log(f"Чистка гос.: номера {lo}–{hi - 1}, оставлено {len(keep)}, удалено {deleted}, гос. не удалось {gov_left}")
+    msg = f"🧹 Удалил {deleted} сообщений по государственным тендерам Prozorro и служебных. Prozorro больше не проверяется — только коммерческие и донорские тендеры."
+    if gov_left:
+        msg += (f"\n\n{gov_left} {plural(gov_left, 'карточку', 'карточки', 'карточек')} Prozorro удалить не получилось: "
+                "Telegram не даёт боту удалять сообщения старше 48 часов. Их нужно удалить вручную (долгое нажатие → Удалить) "
+                "или временно сделать бота администратором и запустить режим purge_gov ещё раз.")
+    tg.send(msg)
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -1538,6 +1581,10 @@ def main():
         refresh(st, cfg, tg)
         save_state(st)
         return
+    if mode == "purge_gov":
+        purge_gov(st, cfg, tg)
+        save_state(st)
+        return
     if mode == "purge":
         purge(st, cfg, tg)
         return
@@ -1560,7 +1607,30 @@ def main():
         save_state(st)
         return
     load_rates()
+    # сторож: между запусками был большой перерыв (например, истёк токен cron-job.org)
+    gap = now_ts() - st.get("last_run", now_ts())
+    if gap > 3 * 3600:
+        alert_once(st, tg, "gap", f"⏸ Бот тендеров не запускался {gap / 3600:.0f} ч. Проверьте задание в cron-job.org и запуски в GitHub → Actions.", 6)
     pz = st.setdefault("prozorro", {})
+    if cfg.get("prozorro_enabled", True):
+        prozorro_run(st, cfg, tg, start, pz)
+    try:
+        commercial_scan(st, cfg, tg)
+    except Exception:
+        log("Коммерческие:", traceback.format_exc())
+    reminders(st, cfg, tg)
+    try:
+        weekly_report(st, cfg, tg)
+    except Exception:
+        log("Сводка:", traceback.format_exc())
+    handle_commands(st, tg)
+    st["last_run"] = now_ts()
+    prune(st)
+    save_state(st)
+    log(f"Готово за {now_ts() - start:.0f} с")
+
+
+def prozorro_run(st, cfg, tg, start, pz):
     try:
         feed_scan(st, cfg, start + FEED_BUDGET_SEC)
         if pz.get("fails", 0) >= 3:
@@ -1583,24 +1653,9 @@ def main():
         except Exception:
             log("Планы:", traceback.format_exc())
             alert_once(st, tg, "plans-crash", f"🐞 Ошибка в модуле планов закупок:\n<code>{esc(traceback.format_exc()[-700:])}</code>", 12)
-    try:
-        commercial_scan(st, cfg, tg)
-    except Exception:
-        log("Коммерческие:", traceback.format_exc())
-    reminders(st, cfg, tg)
-    try:
-        weekly_report(st, cfg, tg)
-    except Exception:
-        log("Сводка:", traceback.format_exc())
-    handle_commands(st, tg)
-    # сторож: лента давно не дочитывалась до конца
     cu = pz.get("caught_up_at")
     if cu and now_ts() - cu > 3 * 3600 and not pz.get("backfill"):
         alert_once(st, tg, "lagging", "⏸ Бот тендеров отстаёт от Prozorro больше 3 часов. Проверьте запуски в GitHub → Actions.", 6)
-    st["last_run"] = now_ts()
-    prune(st)
-    save_state(st)
-    log(f"Готово за {now_ts() - start:.0f} с")
 
 
 if __name__ == "__main__":

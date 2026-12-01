@@ -4,6 +4,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["STATE_DIR"] = tempfile.mkdtemp()
 os.environ.pop("TELEGRAM_TOKEN", None)
 import tenders as T
+_lc = T.load_config
+def _load_config_prozorro_on():   # тест проверяет модуль Prozorro, даже если в config.json он выключен
+    c = _lc(); c["prozorro_enabled"] = True; c["plans"]["enabled"] = True; c["commercial"] = {}
+    return c
+T.load_config = _load_config_prozorro_on
 
 real = json.load(open(os.path.join(os.path.dirname(__file__), "real_odesa_2026-11.json")))
 for t in real:   # сроки в будущем, чтобы тест не устаревал
@@ -78,6 +83,7 @@ print("\nВСЕ ПРОВЕРКИ ПРОШЛИ")
 import importlib, tempfile as _tf
 os.environ["STATE_DIR"] = _tf.mkdtemp()
 importlib.reload(T)
+T.load_config = _load_config_prozorro_on
 T.http_json = fake_http_json
 T.STATE_FILE = os.path.join(os.environ["STATE_DIR"], "state.json")
 down = {"on": True}
