@@ -46,6 +46,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATE_DIR: state
           ARG: ${{ github.event.inputs.arg }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
         run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
 
       - name: Сохранить память бота

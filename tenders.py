@@ -6,7 +6,12 @@
 Запуск: python tenders.py [check|test|help|status]
 Переменные окружения: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, STATE_DIR (по умолчанию ./state).
 """
+import email
+import email.header
+import email.utils
+import hashlib
 import html
+import imaplib
 import json
 import os
 import re
@@ -1266,6 +1271,154 @@ def commercial_scan(st, cfg, tg):
                 alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: коммерческие тендеры не загружаются {s['fails']} раз подряд ({esc(str(e)[:200])}). Prozorro работает как обычно.", 24)
 
 
+# ---------------------------------------------------------------- тендеры из почтовых рассылок (Gmail)
+
+def _decode_header(v):
+    out = []
+    for part, enc in email.header.decode_header(v or ""):
+        if isinstance(part, bytes):
+            out.append(part.decode(enc or "utf-8", "replace"))
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _mail_text(msg):
+    """Текст письма: text/plain, иначе text/html без тегов. Плюс все ссылки из html."""
+    plain, htmls = [], []
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if part.get_content_maintype() == "multipart" or part.get("Content-Disposition", "").startswith("attachment"):
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+            text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        except Exception:
+            continue
+        if ctype == "text/plain":
+            plain.append(text)
+        elif ctype == "text/html":
+            htmls.append(text)
+    links = []
+    for h in htmls:
+        for m in re.finditer(r'<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', h, re.S | re.I):
+            label = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
+            links.append((html.unescape(m.group(1)), label))
+    if plain:
+        text = "\n".join(plain)
+    else:
+        text = "\n".join(re.sub(r"<[^>]+>", "\n", re.sub(r"(?is)<(script|style).*?</\1>", "", h)) for h in htmls)
+        text = html.unescape(text)
+    lines = [re.sub(r"[ \t ]+", " ", l).strip() for l in text.split("\n")]
+    text = "\n".join(l for l in lines if l)
+    if not links:
+        links = [(u, "") for u in re.findall(r"https?://[^\s<>\")]+", text)]
+    return text, links
+
+
+def mail_items(subject, text, links, cfg):
+    """Делит письмо-рассылку на тендеры. Если в письме есть ссылки с названиями — каждая такая
+    ссылка считается тендером, а его описанием — строки до следующей ссылки. Иначе — по строкам
+    со словами из фильтра. Возвращает [(заголовок, фрагмент, ссылка)]."""
+    lines = text.split("\n")
+    def is_hit(s):
+        return bool(text_hits({"title": s, "items": [], "procuringEntity": {}}, cfg))
+    labeled = [(u, l) for u, l in links if len(l) >= 12]
+    items = []
+    if labeled:
+        pos = []
+        for u, l in labeled:
+            idx = next((i for i, line in enumerate(lines) if l[:40] in line), None)
+            pos.append((idx, u, l))
+        starts = sorted(p for p, _, _ in pos if p is not None)
+        for idx, u, l in pos:
+            if not is_hit(l):
+                continue
+            if idx is None:
+                items.append((l, l, u))
+                continue
+            nxt = next((p for p in starts if p > idx), len(lines))
+            items.append((l, "\n".join(lines[idx: min(nxt, idx + 5)]), u))
+    else:
+        hits = [i for i, line in enumerate(lines) if is_hit(line)]
+        for n, i in enumerate(hits):
+            end = min(hits[n + 1] if n + 1 < len(hits) else len(lines), i + 4)
+            items.append((lines[i], "\n".join(lines[i:end]), ""))
+    if not items and is_hit(subject):
+        items.append((subject, "\n".join(lines[:6]), ""))
+    return items
+
+
+def mail_scan(st, cfg, tg):
+    mc = cfg.get("mail") or {}
+    user = os.environ.get("MAIL_USER", "").strip()
+    pwd = os.environ.get("MAIL_APP_PASSWORD", "").replace(" ", "").strip()
+    if not (mc.get("enabled") and user and pwd):
+        return
+    ms = st.setdefault("mail", {})
+    label = mc.get("label") or "Tenders"
+    imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=60)
+    try:
+        imap.login(user, pwd)
+        typ, data = imap.select(f'"{label}"', readonly=True)  # только эта папка, только чтение
+        if typ != "OK":
+            alert_once(st, tg, "mail-label", f"⚠️ В Gmail нет ярлыка «{esc(label)}». Создайте его и фильтр, который кладёт туда письма площадок.", 24)
+            return
+        typ, uv = imap.response("UIDVALIDITY")
+        uidvalidity = (uv[0] or b"").decode() if uv and uv[0] else ""
+        if ms.get("uidvalidity") != uidvalidity:
+            ms["uidvalidity"] = uidvalidity
+            ms["last_uid"] = 0
+            # первый запуск: берём письма только за последние 3 дня
+            since = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%d-%b-%Y")
+            typ, data = imap.uid("search", None, "SINCE", since)
+        else:
+            typ, data = imap.uid("search", None, f"UID {int(ms.get('last_uid', 0)) + 1}:*")
+        uids = [int(u) for u in (data[0] or b"").split() if int(u) > int(ms.get("last_uid", 0))]
+        sent = 0
+        for uid in sorted(uids)[: mc.get("max_per_run", 30)]:
+            typ, msgdata = imap.uid("fetch", str(uid), "(BODY.PEEK[])")
+            raw = next((p[1] for p in msgdata if isinstance(p, tuple)), None)
+            ms["last_uid"] = uid
+            if not raw:
+                continue
+            msg = email.message_from_bytes(raw)
+            subject = _decode_header(msg.get("Subject"))
+            sender = email.utils.parseaddr(msg.get("From") or "")[1]
+            domain = sender.split("@")[-1].lower()
+            text, links = _mail_text(msg)
+            for title, frag, link in mail_items(subject, text, links, cfg)[:8]:
+                t = {"title": title, "description": frag, "procurementMethodType": "commercial", "value": {},
+                     "procuringEntity": {"name": "", "address": {"region": "одес" if re.search(r"одес|odes", frag, re.I) else ""}},
+                     "items": [{"description": title, "classification": {"id": ""}}]}
+                key = "ml" + hashlib.sha1((title + domain).encode()).hexdigest()[:20]
+                if key in st.get("comm_sent", {}):
+                    continue
+                ok, reasons, home, uah, why = match_commercial(t, cfg)
+                if not ok:
+                    continue
+                cat, main = tender_category(t, cfg)
+                lines = [f"📧 <b>Тендер из рассылки</b> · {esc(domain)}",
+                         f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b>" + (" · Одесская область" if home else ""),
+                         "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
+                         f"✉️ Письмо: {esc(short(subject, 150))}", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
+                url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
+                mid = tg.send("\n".join(lines), vote_keyboard({}, url, "c" + key[:16]))
+                if mid is None and not tg.dry:
+                    ms["last_uid"] = uid - 1  # повторим письмо в следующий раз
+                    break
+                st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(), "mid": mid,
+                                                      "cat": cat, "home": home, "url": url, "src": "mail:" + domain}
+                sent += 1
+        ms["last_ok"] = now_ts()
+        log(f"Почта: новых писем {len(uids)}, отправлено {sent}")
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------- еженедельная сводка
 
 def weekly_report(st, cfg, tg, force=False):
@@ -1352,6 +1505,7 @@ HELP = """<b>Бот тендеров Solaris</b>
 <b>Что присылает</b>
 💼 Коммерческие тендеры частных компаний (Zakupivli.Pro, E-Tender): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
 💼 Донорские тендеры для Украины (Contracts Finder)
+📧 Тендеры из рассылок площадок, на которые подписан Solaris (SmartTender, ЕБРР, Mercell…)
 🔥 — СЭС и гибридные станции; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Поставка без монтажа не присылается
 📈 По понедельникам — сводка недели
 
@@ -1618,6 +1772,18 @@ def main():
         commercial_scan(st, cfg, tg)
     except Exception:
         log("Коммерческие:", traceback.format_exc())
+    try:
+        mail_scan(st, cfg, tg)
+        st.setdefault("mail", {})["fails"] = 0
+    except imaplib.IMAP4.error as e:
+        log("Почта:", e)
+        alert_once(st, tg, "mail-auth", f"⚠️ Не получается войти в Gmail ({esc(str(e)[:150])}). Проверьте секреты MAIL_USER и MAIL_APP_PASSWORD — возможно, пароль приложения отозван.", 24)
+    except Exception:
+        m = st.setdefault("mail", {})
+        m["fails"] = m.get("fails", 0) + 1
+        log("Почта:", traceback.format_exc())
+        if m["fails"] >= 3:
+            alert_once(st, tg, "mail-down", "⚠️ Не получается прочитать почту с рассылками тендеров 3 раза подряд.", 24)
     reminders(st, cfg, tg)
     try:
         weekly_report(st, cfg, tg)
