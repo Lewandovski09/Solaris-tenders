@@ -212,7 +212,8 @@
     "zakupivli_max_pages": 12,
     "etender": true,
     "etender_max_pages": 6,
-    "contracts_finder": true
+    "contracts_finder": true,
+    "undp": true
   },
   "mail": {
     "enabled": true,

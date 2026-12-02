@@ -50,7 +50,25 @@ cf_data = {"releases": [
      "tender": {"title": "Procurement of Monocrystalline Photovoltaic Solar Modules", "description": "Ukraine",
                 "tenderPeriod": {"endDate": "2099-01-01T15:00:00Z"}}}], "links": {}}
 
+def undp_row(nid, title, office, deadline="15-Dec-30<br>10:00 AM (New York time)"):
+    cell = '<div class="vacanciesTable__cell"><div class="vacanciesTable__cell__label">\r\n {} \r\n</div>\r\n <span>{}</span></div>'
+    return (f'<a href="view_negotiation.cfm?nego_id={nid}" class="vacanciesTableLink vacanciesTable__row">'
+            + cell.format("Title", title) + cell.format("Ref No", f"UNDP-UKR-{nid}") + cell.format("UNDP Office/Country", office)
+            + cell.format("Process", "RFQ - Request for quotation") + cell.format("Deadline", f"<nobr>{deadline}</nobr>")
+            + cell.format("Posted", "<nobr>01-Dec-26</nobr>") + "</a>")
+undp_page = "".join([
+    undp_row(1, "Installation of hybrid solar power plants for hospitals in Odesa oblast", "UNDP-UKR/UKRAINE"),   # да
+    undp_row(2, "Supply of solar PV modules", "UNDP-UKR/UKRAINE"),                                         # поставка без монтажа — нет
+    undp_row(3, "Installation of solar panels for schools", "UNDP-KEN/KENYA"),                              # не Украина — нет
+    undp_row(4, "Purchase of IT equipment", "UNDP-UKR/UKRAINE"),                                            # не наше
+])
+undp_detail = "<h2>Introduction</h2><p>Turnkey installation of 3 hybrid PV systems with LiFePO4 storage, Odesa oblast</p>"
+
 def fake_http(url, data=None, headers=None, timeout=30, retries=3):
+    if "undp.org/search.cfm" in url:
+        return undp_page.encode()
+    if "view_negotiation" in url:
+        return (undp_detail if url.endswith("=1") else "<h2>Introduction</h2><p>Delivery of 200 PV modules to Kyiv warehouse</p>").encode()
     if "contractsfinder" in url:
         return json.dumps(cf_data).encode()
     if "GetTenders" in url and "e-tender" in url:
@@ -72,7 +90,8 @@ T.commercial_scan(st, cfg, T.TG())
 titles = [t.split("\n")[3] for t, _ in sent]
 for t, b in sent:
     print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
-assert len(sent) == 5, titles
+assert len(sent) == 6, titles
+assert any("UNDP" in t and "hospitals in Odesa" in t and "Одеська" in t for t, _ in sent)
 assert any("Донорский" in t and "hospital in Odesa" in t for t, _ in sent)   # монтаж в Одессе — да; поставка модулей — нет
 assert any("E-Tender" in t and "Одеса" in t and "50 кВт" in t for t, _ in sent)
 assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)

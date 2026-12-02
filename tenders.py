@@ -1246,6 +1246,84 @@ def contracts_finder_scan(st, cfg, tg):
     log(f"Contracts Finder: страниц {pages}, найдено {found}")
 
 
+UNDP_HINT = re.compile(r"solar|photovolt|\bpv\b|inverter|batter|energy|power|electric|generat|\bups\b|storage|"
+                       r"сонячн|енерг|живлен|акумулятор|інвертор", re.I)
+
+
+def _undp_cells(block):
+    cells = {}
+    for m in re.finditer(r'vacanciesTable__cell__label">\s*(.*?)\s*</div>\s*<span>(.*?)</span>', block, re.S):
+        val = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(2)))).strip()
+        cells[m.group(1).strip().lower()] = val
+    return cells
+
+
+def _undp_deadline(s):
+    """'15-Dec-26 10:00 AM (New York time)' -> UTC (Нью-Йорк считаем UTC-5)."""
+    m = re.match(r"(\d{1,2}-[A-Za-z]{3}-\d{2})\s+(\d{1,2}:\d{2}\s*[AP]M)", s or "")
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1) + " " + m.group(2).replace(" ", ""), "%d-%b-%y %I:%M%p")
+    except ValueError:
+        return None
+    return (dt + timedelta(hours=5)).replace(tzinfo=timezone.utc)
+
+
+def undp_scan(st, cfg, tg):
+    """UNDP Україна: публичная страница всех объявлений ПРООН (procurement-notices.undp.org).
+    В списке — только название; для похожих на энергетику берём описание со страницы тендера."""
+    cc = st.setdefault("undp", {})
+    seen = cc.setdefault("seen", {})
+    today = int(now_ts() // 86400)
+    base = "https://procurement-notices.undp.org/"
+    page = http(base + "search.cfm", headers={"Accept": "text/html"}, timeout=90).decode("utf-8", "replace")
+    found = total = 0
+    for m in re.finditer(r'<a href="view_negotiation\.cfm\?nego_id=(\d+)"[^>]*vacanciesTableLink[^>]*>(.*?)</a>', page, re.S):
+        nid, block = m.group(1), m.group(2)
+        if nid in seen:
+            continue
+        c = _undp_cells(block)
+        if "UKR" not in (c.get("undp office/country") or "").upper():
+            continue
+        total += 1
+        title = c.get("title") or ""
+        if not UNDP_HINT.search(title):
+            seen[nid] = today
+            continue
+        end = _undp_deadline(c.get("deadline"))
+        if end and end < datetime.now(timezone.utc):
+            seen[nid] = today
+            continue
+        url = base + "view_negotiation.cfm?nego_id=" + nid
+        desc = ""
+        try:
+            d = http(url, headers={"Accept": "text/html"}, timeout=60).decode("utf-8", "replace")
+            i = d.find("Introduction")
+            if i >= 0:
+                desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", d[i:i + 6000]))).strip()
+        except Exception:
+            pass
+        region = "Україна"
+        mo = re.search(r"Odesa|Odessa|Одес\w*", title + " " + desc, re.I)
+        if mo:
+            region = "Одеська область"
+        t = {"title": title, "description": short(desc, 1500), "procurementMethodType": "commercial",
+             "value": {"amount": None, "currency": "USD"},
+             "procuringEntity": {"name": "ПРООН (UNDP) в Україні", "address": {"region": region}},
+             "items": [{"description": title, "classification": {"id": ""}}]}
+        res = send_commercial(st, cfg, tg, "un" + nid, t, "UNDP Україна (донорская программа)", url, end,
+                              ["🌍 Тендер ПРООН; подача через портал UNDP Quantum (регистрация бесплатная), документация на английском",
+                               f"📋 {esc(c.get('process') or '')}"], c.get("ref no") or nid)
+        if res is None:
+            continue
+        seen[nid] = today
+        found += bool(res)
+        time.sleep(1)
+    cc["seen"] = {k: v for k, v in seen.items() if today - v <= 120}
+    log(f"UNDP: новых по Украине {total}, найдено {found}")
+
+
 def commercial_scan(st, cfg, tg):
     cc = cfg.get("commercial") or {}
     com = st.setdefault("commercial", {})
@@ -1253,9 +1331,9 @@ def commercial_scan(st, cfg, tg):
         return
     com["last"] = now_ts()
     names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender",
-             "contracts_finder": "Contracts Finder"}
+             "contracts_finder": "Contracts Finder", "undp": "UNDP Україна"}
     for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan), ("etender", etender_scan),
-                     ("contracts_finder", contracts_finder_scan)):
+                     ("contracts_finder", contracts_finder_scan), ("undp", undp_scan)):
         if not cc.get(name):
             continue
         s = st.setdefault(name, {})
