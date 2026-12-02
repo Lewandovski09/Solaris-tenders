@@ -1,6 +1,7 @@
 {
   "_comment": "Фильтры бота тендеров Solaris. Тендер подходит, если есть код CPV из cpv_strong или слово из keywords (в названии или описании; в позициях — только если их немного или подходящих не меньше трети), и в названии нет слов из exclude_words. Менять можно прямо на GitHub; бот подхватит со следующего запуска. only_home=true — присылать только Одесскую область (outside_min_uah тогда не используется). categories — ярлык в начале сообщения: [название, слова, главный?]; 🔥 ставится, если категория главная. priceQuotation (Prozorro Market) пропускается: Solaris не поставщик каталога. deye_words — метка 🟢 Deye. urgent_days — ⚡ если до конца подачи меньше N дней. plans — планы закупок: присылаются, если до планового объявления не меньше min_lead_days дней или оно в следующем месяце и позже. skip_goods — не присылать чистую поставку товара (mainProcurementCategory=goods), если в названии/описании нет слов о монтаже из install_words. commercial — коммерческие тендеры частных компаний (SmartTender, Zakupivli.Pro): Одесская область — все подходящие; другие области — только главные категории (СЭС, гибридные станции/АКБ), если main_anywhere=true, потому что у частных компаний в адресе часто головной офис, а объект в другой области. prozorro_enabled=false (с 01.12.2026) — государственные тендеры и планы закупок Prozorro не проверяются, Solaris в них пока не участвует; работают только коммерческие и донорские источники. mail — тендеры из рассылок площадок (SmartTender, ЕБРР, Mercell…): бот читает только ярлык Gmail из mail.label, письма не помечает прочитанными. Нужны секреты MAIL_USER и MAIL_APP_PASSWORD.",
   "prozorro_enabled": false,
+  "prozorro_market": true,
   "home_region_words": [
     "одес"
   ],
@@ -213,7 +214,10 @@
     "etender": true,
     "etender_max_pages": 6,
     "contracts_finder": true,
-    "undp": true
+    "undp": true,
+    "results": true,
+    "undp_awards": true,
+    "cf_awards": true
   },
   "mail": {
     "enabled": true,

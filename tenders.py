@@ -42,6 +42,7 @@ RUN_BUDGET_SEC = int(os.environ.get("RUN_BUDGET_SEC", "600"))   # сколько
 FEED_BUDGET_SEC = 240
 ACTIVE_STATUSES = {"active.enquiries", "active.tendering"}
 FINAL_STATUSES = {"complete", "cancelled", "unsuccessful"}
+AWARD_STATUSES = {"active.qualification", "active.awarded", "complete"}
 CHECKED_KEEP_DAYS = 60
 SENT_KEEP_DAYS = 120
 
@@ -593,12 +594,13 @@ def feed_scan(st, cfg, deadline):
             if tid in sent:
                 queue[tid] = {"k": "upd", "dm": it.get("dateModified")}
                 continue
-            if it.get("status") not in ACTIVE_STATUSES or it.get("procurementMethodType") in skip:
+            reg = (((it.get("procuringEntity") or {}).get("address") or {}).get("region") or "").lower()
+            home = any(w in reg for w in cfg["home_region_words"])
+            late = cfg.get("_silent") and home and it.get("status") in AWARD_STATUSES
+            if (it.get("status") not in ACTIVE_STATUSES and not late) or it.get("procurementMethodType") in skip:
                 continue
             if tid[:16] in checked:
                 continue
-            reg = (((it.get("procuringEntity") or {}).get("address") or {}).get("region") or "").lower()
-            home = any(w in reg for w in cfg["home_region_words"])
             if tid not in queue:
                 added += 1
             queue[tid] = {"k": "new", "h": 1 if home else 0}
@@ -655,7 +657,16 @@ def process_queue(st, cfg, tg, deadline):
                     else:
                         ok, reasons, home, uah, why = match_tender(t, cfg)
                         checked[tid[:16]] = today
-                        if ok and tid not in sent:
+                        if ok and tid not in sent and cfg.get("_silent"):
+                            if home:
+                                sent[tid] = {"tid": t.get("tenderID"), "title": short(t.get("title"), 120),
+                                             "cat": tender_category(t, cfg)[0], "exp": uah,
+                                             "end": (t.get("tenderPeriod") or {}).get("endDate"),
+                                             "st": t.get("status"), "at": now_ts(), "mid": None, "home": home,
+                                             "uah": uah, "src": "prozorro", "silent": True}
+                                handle_update(st, cfg, tg, t)
+                                matched += 1
+                        elif ok and tid not in sent:
                             end = parse_dt((t.get("tenderPeriod") or {}).get("endDate"))
                             if end and end < datetime.now(timezone.utc):
                                 pass  # срок уже прошёл (бывает при первом запуске)
@@ -697,6 +708,12 @@ def handle_update(st, cfg, tg, t):
     mid = s.get("mid")
     title = esc(s.get("title"))
     btn = [[{"text": "Открыть в Prozorro", "url": TENDER_URL.format(t.get("tenderID"))}]]
+    if cfg.get("_silent"):
+        class _Mute:
+            dry = True
+            def send(self, *a, **k):
+                return None
+        tg = _Mute()
     new_end = (t.get("tenderPeriod") or {}).get("endDate")
     if new_end and s.get("end") and new_end != s["end"] and status in ACTIVE_STATUSES:
         a, b = parse_dt(s["end"]), parse_dt(new_end)
@@ -1324,6 +1341,160 @@ def undp_scan(st, cfg, tg):
     log(f"UNDP: новых по Украине {total}, найдено {found}")
 
 
+# ---------------------------------------------------------------- итоги коммерческих и донорских тендеров
+
+def _award_reply(st, tg, v, lines):
+    """Ответ на карточку тендера и пометка, что итог отправлен."""
+    btn = [[{"text": "Открыть на площадке", "url": v["url"]}]] if v.get("url") else None
+    tg.send("\n".join(lines), btn, reply_to=v.get("mid"))
+    v["final"] = True
+
+
+def _etender_result(st, cfg, tg, key, v):
+    tid = key[2:]
+    d = (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
+    title = esc(v.get("title"))
+    wins = []
+    for lot in d.get("lots") or []:
+        for a in lot.get("awards") or []:
+            if a.get("status") == 7 and a.get("orgName"):
+                cur = (((a.get("value") or {}).get("currency")) or {}).get("code") or "UAH"
+                wins.append((a["orgName"], a.get("amount"), cur))
+    nbids = len([b for b in d.get("bids") or [] if not b.get("isDeleted")])
+    if wins:
+        lines = [f"🏆 <b>Итоги</b>: {title}"]
+        lines += [f"Победитель: {esc(short(n, 120))} — {fmt_money(a, c) if a else 'цена не указана'}" for n, a, c in wins[:3]]
+        if nbids:
+            lines.append(f"Участников: {nbids}")
+        _award_reply(st, tg, v, lines)
+        n, a, c = wins[0]
+        v["award"] = {"name": short(n, 80), "amount": to_uah(sum(x[1] or 0 for x in wins) or None, c), "exp": None,
+                      "bids": nbids, "at": now_ts()}
+        return
+    days = (datetime.now(timezone.utc) - parse_dt(v["end"])).days
+    if d.get("isClosed") and days > 3 and not nbids:
+        v["final"] = True  # итоги закрыты — смотреть нечего
+    elif days > 30:
+        _award_reply(st, tg, v, [f"ℹ️ {title}: победитель на E-Tender так и не опубликован (заказчик мог скрыть итоги)."])
+
+
+ZK_STATUS = {"Відмінена": "❌ <b>Закупка отменена</b>", "Скасована": "❌ <b>Закупка отменена</b>",
+             "Не відбулася": "⚪ <b>Закупка не состоялась</b>", "Неуспішна": "⚪ <b>Закупка не состоялась</b>",
+             "Завершена": "✅ <b>Закупка завершена</b>"}
+
+
+def _zakupivli_result(st, cfg, tg, key, v):
+    page = http(v["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
+    txt = html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page, flags=re.S)))
+    m = re.search(r"Очікувана вартість.{0,80}?(Відмінена|Скасована|Не відбулася|Неуспішна|Завершена)", re.sub(r"\s+", " ", txt))
+    if not m:
+        if (datetime.now(timezone.utc) - parse_dt(v["end"])).days > 30:
+            v["final"] = True
+        return
+    lines = [f"{ZK_STATUS[m.group(1)]}: {esc(v.get('title'))}"]
+    if m.group(1) == "Завершена":
+        lines.append("Победителя и цену Zakupivli.Pro публично не показывает — узнать можно только у заказчика.")
+    v["result"] = m.group(1)
+    _award_reply(st, tg, v, lines)
+
+
+def comm_results(st, cfg, tg):
+    """Раз в час: итоги по присланным коммерческим тендерам, у которых прошёл срок подачи."""
+    now = datetime.now(timezone.utc)
+    done = 0
+    for key, v in list(st.get("comm_sent", {}).items()):
+        if v.get("final") or not v.get("end") or not key.startswith(("et", "zk")):
+            continue
+        end = parse_dt(v["end"])
+        if not end or end > now:
+            continue
+        if (now - end).days > 45:
+            v["final"] = True
+            continue
+        try:
+            (_etender_result if key.startswith("et") else _zakupivli_result)(st, cfg, tg, key, v)
+        except Exception:
+            log("Итоги", key, traceback.format_exc()[-300:])
+        done += 1
+        if done >= 30:
+            break
+        time.sleep(0.5)
+    log(f"Итоги коммерческих: проверено {done}")
+
+
+def _market_add(st, cfg, tg, key, src, title, desc, name, amount, cur, url, ref=""):
+    """Итог донорского тендера в Украине по нашей теме — в копилку для сводки; если карточку присылали — ответом на неё."""
+    ma = st.setdefault("market_awards", {})
+    if key in ma:
+        return False
+    t = {"title": title, "description": desc, "items": [], "procuringEntity": {}}
+    if not text_hits(t, cfg) or any(re.search(w, title or "", re.I) for w in cfg["exclude_words"]):
+        return False
+    home = bool(re.search(r"odes|одес", (title or "") + " " + (desc or ""), re.I))
+    ma[key] = {"src": src, "title": short(title, 120), "name": short(name, 80), "amount": to_uah(amount, cur),
+               "at": now_ts(), "url": url, "home": home}
+    for k, v in st.get("comm_sent", {}).items():
+        if not v.get("final") and ref and ref in (v.get("tid") or ""):
+            _award_reply(st, tg, v, [f"🏆 <b>Итоги</b>: {esc(v.get('title'))}",
+                                     f"Победитель: {esc(short(name, 120))} — {fmt_money(amount, cur) if amount else 'цена не указана'}"])
+            v["award"] = {"name": short(name, 80), "amount": to_uah(amount, cur), "exp": None, "at": now_ts()}
+            ma[key]["linked"] = True  # уже учтён в карточке, в сводке не дублируем
+    return True
+
+
+def undp_awards(st, cfg, tg):
+    """Итоги тендеров ПРООН в Украине (страница Contract Awards)."""
+    page = http("https://procurement-notices.undp.org/view_awards.cfm", headers={"Accept": "text/html"}, timeout=90).decode("utf-8", "replace")
+    added = 0
+    for block in page.split('<div class="contractsTable__row">')[1:]:
+        block = block[:6000]
+        if "UKRAINE" not in block.upper():
+            continue
+        def field(name):
+            m = re.search(r'contractsTable__category__title">\s*' + name + r'[^<]*</span>(.*?)</div>', block, re.S | re.I)
+            return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip() if m else ""
+        m = re.search(r"<h3>(.*?)</h3>", block, re.S)
+        title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip() if m else ""
+        ref = field("Contract Reference Number")
+        name = field("Name of Contractor")
+        am = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", field("Contract Amount"))
+        amount = float(am.group(1).replace(",", "")) if am else None
+        key = "undp:" + hashlib.md5((ref + title).encode()).hexdigest()[:12]
+        uref = (re.search(r"UNDP-UKR-\d+", ref + " " + title) or [None])[0] or ""
+        added += _market_add(st, cfg, tg, key, "UNDP", title, field("Description of Contract"), name, amount, "USD",
+                             "https://procurement-notices.undp.org/view_awards.cfm", uref)
+    log(f"UNDP итоги: новых по теме {added}")
+
+
+def contracts_finder_awards(st, cfg, tg):
+    """Итоги донорских закупок для Украины в Contracts Finder."""
+    cc = st.setdefault("contracts_finder", {})
+    since = cc.get("aw_since") or (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%S")
+    url = ("https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search?"
+           + urllib.parse.urlencode({"publishedFrom": since, "stages": "award", "limit": 100, "keyword": "Ukraine"}))
+    started = datetime.now(timezone.utc) - timedelta(hours=2)
+    added = pages = 0
+    while url and pages < 10:
+        data = http_json(url, timeout=60)
+        pages += 1
+        for rel in data.get("releases") or []:
+            tdr = rel.get("tender") or {}
+            blob = json.dumps(rel, ensure_ascii=False)
+            if not re.search(r"ukrain|україн", blob, re.I):
+                continue
+            for a in rel.get("awards") or []:
+                sup = "; ".join(x.get("name") or "" for x in a.get("suppliers") or [])
+                v = a.get("value") or {}
+                added += _market_add(st, cfg, tg, "cf:" + (rel.get("ocid") or "") + ":" + str(a.get("id")), "Contracts Finder",
+                                     tdr.get("title"), tdr.get("description"), sup, v.get("amount"), v.get("currency") or "GBP",
+                                     "https://www.contractsfinder.service.gov.uk/Notice/" + (rel.get("ocid") or "").split("-", 2)[-1],
+                                     rel.get("ocid") or "")
+        url = (data.get("links") or {}).get("next")
+        time.sleep(1)
+    cc["aw_since"] = started.strftime("%Y-%m-%dT%H:%M:%S")
+    log(f"Contracts Finder итоги: страниц {pages}, новых по теме {added}")
+
+
 def commercial_scan(st, cfg, tg):
     cc = cfg.get("commercial") or {}
     com = st.setdefault("commercial", {})
@@ -1331,9 +1502,11 @@ def commercial_scan(st, cfg, tg):
         return
     com["last"] = now_ts()
     names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender",
-             "contracts_finder": "Contracts Finder", "undp": "UNDP Україна"}
+             "contracts_finder": "Contracts Finder", "undp": "UNDP Україна", "results": "Итоги тендеров",
+             "undp_awards": "UNDP (итоги)", "cf_awards": "Contracts Finder (итоги)"}
     for name, fn in (("smarttender", smarttender_scan), ("zakupivli", zakupivli_scan), ("etender", etender_scan),
-                     ("contracts_finder", contracts_finder_scan), ("undp", undp_scan)):
+                     ("contracts_finder", contracts_finder_scan), ("undp", undp_scan), ("results", comm_results),
+                     ("undp_awards", undp_awards), ("cf_awards", contracts_finder_awards)):
         if not cc.get(name):
             continue
         s = st.setdefault(name, {})
@@ -1528,21 +1701,36 @@ def weekly_report(st, cfg, tg, force=False):
         cats[v.get("cat") or "📦 Другое"] = cats.get(v.get("cat") or "📦 Другое", 0) + 1
     for c, n in sorted(cats.items(), key=lambda x: -x[1]):
         lines.append(f"  {c}: {n}")
-    res = [v for v in sent if (v.get("award") or {}).get("at", 0) > t7]
+    # итоги: госзакупки Одесской области (Prozorro), коммерческие и донорские
+    wins = []  # (источник, название, award, url)
+    for v in sent:
+        if v.get("award"):
+            wins.append(("Prozorro", v.get("title"), v["award"], ""))
+    for v in st.get("comm_sent", {}).values():
+        if v.get("award"):
+            wins.append((v.get("src") or "", v.get("title"), v["award"], v.get("url")))
+    for v in st.get("market_awards", {}).values():
+        if v.get("linked"):
+            continue
+        wins.append((v.get("src") or "", v.get("title"), {"name": v.get("name"), "amount": v.get("amount"), "at": v.get("at")}, v.get("url")))
+    if not cfg.get("prozorro_enabled", True) and cfg.get("prozorro_market"):
+        lines += ["", f"🏛 Госзакупки по теме в Одесской области за неделю: {len(new_t)} (в группу не присылаются, только для понимания рынка)"]
+    res = [w for w in wins if w[2].get("at", 0) > t7]
     if res:
         lines += ["", "<b>🏆 Итоги за неделю</b>"]
-        for v in sorted(res, key=lambda v: -(v["award"].get("amount") or 0)):
-            a = v["award"]
+        for src, title, a, url in sorted(res, key=lambda w: -(w[2].get("amount") or 0))[:15]:
             disc = ""
             if a.get("amount") and a.get("exp"):
                 disc = f" ({(a['amount'] / a['exp'] - 1) * 100:+.0f}% к ожидаемой)"
             bids = f", участников {a['bids']}" if a.get("bids") else ""
-            lines.append(f"• {esc(short(v['title'], 70))}\n  {esc(a.get('name'))} — {fmt_money(a.get('amount'))}{disc}{bids}")
+            money = fmt_money(a.get("amount")) if a.get("amount") else "цена не указана"
+            lines.append(f"• [{esc(src.split(' ')[0])}] {esc(short(title, 70))}\n  {esc(a.get('name'))} — {money}{disc}{bids}")
+    comm_done = [v for v in st.get("comm_sent", {}).values() if v.get("result") and v.get("at", 0) > t90]
     closed = [v for v in sent if v.get("closed_at", 0) > t7]
     if closed:
-        lines.append(f"\n❌ Отменено или не состоялось: {len(closed)}")
+        lines.append(f"\n❌ Госзакупок отменено или не состоялось: {len(closed)}")
     # рынок за 90 дней
-    aw90 = [v["award"] for v in sent if (v.get("award") or {}).get("at", 0) > t90 and v["award"].get("amount")]
+    aw90 = [w[2] for w in wins if w[2].get("at", 0) > t90 and w[2].get("amount") and w[2].get("name")]
     if aw90:
         top = {}
         for a in aw90:
@@ -1550,11 +1738,13 @@ def weekly_report(st, cfg, tg, force=False):
             x[0] += 1
             x[1] += a["amount"]
         discs = [a["amount"] / a["exp"] - 1 for a in aw90 if a.get("exp")]
-        lines += ["", f"<b>🥇 Кто выигрывает (90 дней, {len(aw90)} {plural(len(aw90), 'тендер', 'тендера', 'тендеров')})</b>"]
-        for name, (n, total) in sorted(top.items(), key=lambda x: (-x[1][0], -x[1][1]))[:5]:
+        lines += ["", f"<b>🥇 Кто выигрывает (90 дней, {len(aw90)} {plural(len(aw90), 'контракт', 'контракта', 'контрактов')})</b>"]
+        for name, (n, total) in sorted(top.items(), key=lambda x: (-x[1][0], -x[1][1]))[:7]:
             lines.append(f"• {esc(name)} — {n} {plural(n, 'победа', 'победы', 'побед')}, {fmt_money(total)}")
         if discs:
-            lines.append(f"Средняя цена победителя: {sum(discs) / len(discs) * 100:+.0f}% к ожидаемой стоимости")
+            lines.append(f"Средняя цена победителя в госзакупках: {sum(discs) / len(discs) * 100:+.0f}% к ожидаемой стоимости")
+    if comm_done:
+        lines.append(f"Коммерческих закупок завершено без публикации победителя: {sum(1 for v in comm_done if v['result'] == 'Завершена')}")
     # работа команды
     allrec = sent + plans + list(st.get("comm_sent", {}).values())
     votes = [v.get("votes") or {} for v in allrec if v.get("at", 0) > t7]
@@ -1582,10 +1772,11 @@ HELP = """<b>Бот тендеров Solaris</b>
 
 <b>Что присылает</b>
 💼 Коммерческие тендеры частных компаний (Zakupivli.Pro, E-Tender): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
-💼 Донорские тендеры для Украины (Contracts Finder)
+💼 Донорские тендеры для Украины (Contracts Finder, ПРООН)
 📧 Тендеры из рассылок площадок, на которые подписан Solaris (SmartTender, ЕБРР, Mercell…)
 🔥 — СЭС и гибридные станции; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Поставка без монтажа не присылается
-📈 По понедельникам — сводка недели
+🏆 Итоги — ответом на карточку тендера: победитель и цена (E-Tender, ПРООН, Contracts Finder); у Zakupivli.Pro — только «завершена / отменена», победителя площадка не показывает
+📈 По понедельникам — сводка недели: что нашли, кто выиграл, кто чаще всего выигрывает за 90 дней. Туда же входят госзакупки СЭС в Одесской области (Prozorro) — только для понимания рынка, отдельными сообщениями они не приходят
 
 <b>Кнопки под тендером</b>
 👍 Берём — участвуем, на кнопке видно, кто нажал
@@ -1846,6 +2037,9 @@ def main():
     pz = st.setdefault("prozorro", {})
     if cfg.get("prozorro_enabled", True):
         prozorro_run(st, cfg, tg, start, pz)
+    elif cfg.get("prozorro_market"):
+        # госзакупки не присылаются, но читаются: кто в Одесской области выигрывает СЭС и по какой цене
+        prozorro_run(st, dict(cfg, _silent=True, plans={"enabled": False}), tg, start, pz)
     try:
         commercial_scan(st, cfg, tg)
     except Exception:
