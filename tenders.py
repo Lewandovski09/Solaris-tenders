@@ -341,6 +341,9 @@ def to_uah(amount, cur):
     return amount * RATES.get(cur or "UAH", RATES["USD"])
 
 
+# «встановлення ділових відносин», «встановлення ціни» и т.п. — это не монтаж
+NOT_INSTALL = re.compile(r"встановлен\w*\s+(ділових|договірних|партнерських|господарських|відносин|цін|ціни|термін|строк|вимог|порядк|факт|особ|контакт)\w*", re.I)
+
 def proc_category(t):
     """goods / works / services. У планов поля нет — определяем по CPV: 45… работы, 50… и выше услуги."""
     if t.get("mainProcurementCategory"):
@@ -387,7 +390,7 @@ def match_tender(t, cfg):
         return False, reasons, False, None, "закупка электроэнергии"
     if cfg.get("skip_goods") and proc_category(t) == "goods":
         head, items = tender_texts(t)
-        if not cfg["_install"].search(head + " " + " ".join(items)):
+        if not cfg["_install"].search(NOT_INSTALL.sub(" ", head + " " + " ".join(items))):
             return False, reasons, False, None, "чистая поставка товара без монтажа"
     home = is_home(t, cfg)
     amount, cur, _ = tender_value(t)
@@ -2133,6 +2136,17 @@ def main():
         tg.send("⚠️ Память бота тендеров повреждена, начинаю с чистого листа (могут повториться тендеры за последние дни).")
     if mode == "help":
         tg.send(HELP)
+        return
+    if mode == "delete":
+        # тихо удалить сообщения бота по номерам из arg (через запятую)
+        for m in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip().isdigit()]:
+            r = tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": int(m)}, quiet=True)
+            log("Удаление", m, bool(r and r.get("ok")))
+            for v in st.get("comm_sent", {}).values():
+                if v.get("mid") == int(m):
+                    v["mid"] = None
+                    v["final"] = True
+        save_state(st)
         return
     if mode == "docs":
         mid = tg.send(DOCS)
