@@ -1567,6 +1567,85 @@ def _mail_text(msg):
     return text, links
 
 
+def _st_real_url(u):
+    """click.smarttender.biz/sl?u=<настоящий адрес> → настоящий адрес."""
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
+        if q.get("u"):
+            return q["u"][0]
+    except Exception:
+        pass
+    return u
+
+
+def _st_dt(s):
+    m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})\s+(\d{1,2}):(\d{2})", s or "")
+    if not m:
+        return None
+    d, mo, y, h, mi = map(int, m.groups())
+    return datetime(y, mo, d, h, mi, tzinfo=timezone(timedelta(hours=2))).astimezone(timezone.utc)
+
+
+def smarttender_mail(subject, text, links):
+    """Письма SmartTender. Возвращает список тендеров
+    [{"num", "gov", "t", "url", "end", "extra"}]; [] — служебное письмо (регистрация и т.п.)."""
+    flat = re.sub(r"[*|]+", " ", text)
+    flat = re.sub(r"<!\[endif\]", " ", flat)
+    out = []
+    # 1) ежедневная подборка: «Закупівля № 34101481 [ ссылка ] Замовник: … Предмет закупівлі: … Бюджет: …»
+    blocks = re.split(r"(?=Закупівля\s*№\s*\d+)", flat)
+    for b in blocks[1:]:
+        num = re.match(r"Закупівля\s*№\s*(\d+)", b).group(1)
+        m = re.search(r"\[\s*(https?://\S+)\s*\]", b)
+        url = _st_real_url(m.group(1)) if m else ""
+        org = re.search(r"Замовник:\s*(.+?)\s*\(", b, re.S)
+        reg = re.search(r"Місто:.*?,\s*([^,()]*област[ьі]|м\.\s*Київ|Київ)\s*\)", b, re.S)
+        subj = re.search(r"Предмет закупівлі:\s*(.+?)(?:\[|Тип закупівлі)", b, re.S)
+        typ = re.search(r"Тип закупівлі:\s*([^\n]+)", b)
+        bud = re.search(r"Бюджет:\s*([\d\s]+,\d{2})\s*грн", b)
+        title = re.sub(r"\s+", " ", subj.group(1)).strip(" «»\"") if subj else ""
+        amount = float(re.sub(r"\s", "", bud.group(1)).replace(",", ".")) if bud else None
+        gov = "publichni-zakupivli" in url or "prozorro" in url or bool(re.search(r"публічн|prozorro", subject, re.I))
+        t = {"title": title, "description": "", "procurementMethodType": "commercial",
+             "value": {"amount": amount, "currency": "UAH"},
+             "procuringEntity": {"name": re.sub(r"\s+", " ", org.group(1)).strip() if org else "",
+                                 "address": {"region": reg.group(1).strip() if reg else ""}},
+             "items": [{"description": title, "classification": {"id": ""}}]}
+        out.append({"num": num, "gov": gov, "t": t, "url": url, "end": _st_dt((re.search(r"Закінчення прийому пропозицій:\s*([^\n]+)", b) or [""])[0]),
+                    "extra": [f"📋 {esc(typ.group(1).strip())}"] if typ else []})
+    if out:
+        return out
+    # 2) отдельное письмо о коммерческом тендере: «[ОРГАНИЗАТОР] Тендер №34101969 "Название" Запит на комерційну пропозицію»
+    m = re.search(r"Тендер\s*№\s*(\d+)\s*\"(.+?)\"", subject)
+    if not m:
+        return []
+    num, title = m.group(1), m.group(2)
+    org = re.match(r"\[(.+?)\]", subject)
+    addr = re.search(r"Адреса:\s*([^\n]+?)(?:\s+МФО|\n|$)", flat)
+    lots = re.findall(r"^\s*\d+\s+(.+?)\s+(\d+\s*(?:штук\w*|шт\.?|компл\w*|послуг\w*|кВт\w*|\w+)?)\s*$", flat, re.M)
+    lots = [(a.strip(), b.strip()) for a, b in lots if len(a) > 5 and re.search(r"[A-Za-zА-Яа-яІіЇїЄє]{3}", a)][:10]
+    # все позиции — оборудование «N штук» → это поставка (монтаж Solaris интересен, чистая поставка — нет)
+    goods = bool(lots) and all(re.match(r"\d+\s*(штук|шт)", q) for _, q in lots)
+    lots = [f"{a} — {q}" for a, q in lots]
+    end = _st_dt((re.search(r"по\s+(\d{2}\.\d{2}\.\d{4}\s+\d{1,2}:\d{2})", flat) or [""])[0])
+    url = next((_st_real_url(u) for u, l in links if "Перейти до тендеру" in (l or "")), "")
+    region = ""
+    if addr:
+        a = addr.group(1)
+        mm = re.search(r"([А-ЯІЇЄҐ][\w'’-]+ська область|Одес\w*|Київ)", a)
+        region = mm.group(1) if mm else a
+    t = {"title": title, "description": "\n".join(lots), "procurementMethodType": "commercial", "value": {},
+         "mainProcurementCategory": "goods" if goods else None,
+         "procuringEntity": {"name": org.group(1) if org else "", "address": {"region": region}},
+         "items": [{"description": l, "classification": {"id": ""}} for l in lots] or [{"description": title, "classification": {"id": ""}}]}
+    extra = []
+    if "безкоштовна" in flat:
+        extra.append("🆓 Участие бесплатное")
+    if lots:
+        extra.append("📦 " + esc("; ".join(lots[:5])))
+    return [{"num": num, "gov": False, "t": t, "url": url, "end": end, "extra": extra}]
+
+
 def mail_items(subject, text, links, cfg):
     """Делит письмо-рассылку на тендеры. Если в письме есть ссылки с названиями — каждая такая
     ссылка считается тендером, а его описанием — строки до следующей ссылки. Иначе — по строкам
@@ -1638,6 +1717,22 @@ def mail_scan(st, cfg, tg):
             sender = email.utils.parseaddr(msg.get("From") or "")[1]
             domain = sender.split("@")[-1].lower()
             text, links = _mail_text(msg)
+            if "smarttender" in domain:
+                retry = False
+                for it in smarttender_mail(subject, text, links):
+                    key = "st" + it["num"]
+                    if it["gov"] or key in st.get("comm_sent", {}):
+                        continue  # госзакупки Prozorro не присылаем
+                    url = it["url"] or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
+                    res = send_commercial(st, cfg, tg, key, it["t"], "SmartTender", url, it["end"], it["extra"], "№" + it["num"])
+                    if res is None:
+                        retry = True
+                        break
+                    sent += bool(res)
+                if retry:
+                    ms["last_uid"] = uid - 1
+                    break
+                continue
             for title, frag, link in mail_items(subject, text, links, cfg)[:8]:
                 t = {"title": title, "description": frag, "procurementMethodType": "commercial", "value": {},
                      "procuringEntity": {"name": "", "address": {"region": "одес" if re.search(r"одес|odes", frag, re.I) else ""}},
@@ -1661,6 +1756,12 @@ def mail_scan(st, cfg, tg):
                 st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(), "mid": mid,
                                                       "cat": cat, "home": home, "url": url, "src": "mail:" + domain}
                 sent += 1
+        for k, v in st.get("comm_sent", {}).items():
+            # карточки SmartTender, разобранные до 03.12.2026 старым способом (госзакупка и поставка без монтажа)
+            if k.startswith("ml") and v.get("mid") and "smarttender" in (v.get("src") or ""):
+                tg.call("deleteMessage", {"chat_id": tg.chat, "message_id": v["mid"]}, quiet=True)
+                v["mid"] = None
+                v["final"] = True
         ms["last_ok"] = now_ts()
         log(f"Почта: новых писем {len(uids)}, отправлено {sent}")
     finally:

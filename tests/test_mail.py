@@ -15,7 +15,7 @@ html_body = """<p>Нові тендери за вашою підпискою:</p
 <p><a href="https://smarttender.biz/komertsiyni-torgy/222/">Канцтовари для офісу</a></p>
 <p><a href="https://smarttender.biz/komertsiyni-torgy/333/">Встановлення системи резервного живлення (інвертор, АКБ) на складі</a></p>
 <p>Київська область</p>"""
-m = MIMEMultipart("alternative"); m["Subject"] = "Нові тендери SmartTender"; m["From"] = "SmartTender <noreply@smarttender.biz>"
+m = MIMEMultipart("alternative"); m["Subject"] = "Нові тендери SmartTender"; m["From"] = "Mercell <noreply@mercell.com>"
 m.attach(MIMEText(html_body, "html", "utf-8"))
 RAW = m.as_bytes()
 
