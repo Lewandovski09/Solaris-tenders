@@ -957,6 +957,16 @@ def match_commercial(t, cfg):
     другие области — только главные категории (СЭС, гибридные станции, АКБ)."""
     c2 = dict(cfg, only_home=False, outside_min_uah=0, skip_method_types=[])
     ok, reasons, home, uah, why = match_tender(t, c2)
+    if not ok and why == "чистая поставка товара без монтажа" and (cfg.get("commercial") or {}).get("check_unclear", True):
+        # «Б»: станция/комплект СЭС в Одесской области, монтаж не упомянут — присылаем с пометкой «проверить»
+        home = is_home(t, cfg)
+        cat, main = tender_category(t, cfg)
+        title = t.get("title") or ""
+        system = re.search(r"станці|\bсес\b|сонячн\w*\s+систем|комплект|систем\w*\s+(резервн|автономн|накопич|безперебійн)", title, re.I)
+        supply = re.match(r"\s*(поставка|постачання)\b", title, re.I)
+        if home and main and system and not supply and not t.get("_pieces"):
+            t["_unclear"] = True
+            return True, reasons, home, uah, ""
     if not ok:
         return False, reasons, home, uah, why
     if home:
@@ -975,6 +985,8 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
         lines.append("⚡ Срочно: мало времени на подготовку")
     if is_deye(t, cfg):
         lines.append("🟢 Deye — наше оборудование")
+    if t.get("_unclear"):
+        lines.append("⚠️ Монтаж не указан — проверьте документацию: возможно, только поставка")
     pe = t.get("procuringEntity") or {}
     amount, cur, _ = tender_value(t)
     lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
@@ -1638,7 +1650,7 @@ def smarttender_mail(subject, text, links):
         mm = re.search(r"([А-ЯІЇЄҐ][\w'’-]+ська область|Одес\w*|Київ)", a)
         region = mm.group(1) if mm else a
     t = {"title": title, "description": "\n".join(lots), "procurementMethodType": "commercial", "value": {},
-         "mainProcurementCategory": "goods" if goods else None,
+         "mainProcurementCategory": "goods" if goods else None, "_pieces": goods,
          "procuringEntity": {"name": org.group(1) if org else "", "address": {"region": region}},
          "items": [{"description": l, "classification": {"id": ""}} for l in lots] or [{"description": title, "classification": {"id": ""}}]}
     extra = []

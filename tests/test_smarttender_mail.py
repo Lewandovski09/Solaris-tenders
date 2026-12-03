@@ -44,3 +44,17 @@ assert not ok and "поставка" in why, why
 # 4. служебные письма (регистрация и т.п.) — ничего
 assert T.smarttender_mail("Реєстрація на SmartTender пройшла успішно!", "Вітаємо!", []) == []
 print("Письма SmartTender — ОК")
+
+# 5. «Б»: комплект СЭС в Одесской области без слов о монтаже — приходит с пометкой «проверить»
+t = {"title": "Комплект обладнання сонячної електростанції 30 кВт", "description": "", "procurementMethodType": "commercial",
+     "value": {}, "procuringEntity": {"name": "ТОВ Агро", "address": {"region": "Одеська область"}},
+     "items": [{"description": "Комплект СЕС", "classification": {"id": "09331000-8"}}]}
+ok, *_ = T.match_commercial(t, cfg)
+assert ok and t.get("_unclear"), t
+assert "Монтаж не указан" in T.commercial_message(t, "E-Tender", "https://x", ["CPV"], True, None, [], cfg)
+# та же, но в Киеве — нет; и «Поставка …» — нет
+t2 = dict(t, procuringEntity={"name": "ТОВ", "address": {"region": "Київська область"}}); t2.pop("_unclear", None)
+assert not T.match_commercial(t2, cfg)[0]
+t3 = dict(t, title="Поставка комплекту сонячної електростанції"); t3.pop("_unclear", None)
+assert not T.match_commercial(t3, cfg)[0]
+print("Сомнительные с пометкой — ОК")

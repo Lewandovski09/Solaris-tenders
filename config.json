@@ -210,6 +210,7 @@
     "zakupivli": true,
     "interval_min": 60,
     "main_anywhere": true,
+    "check_unclear": true,
     "zakupivli_max_pages": 12,
     "etender": true,
     "etender_max_pages": 6,
