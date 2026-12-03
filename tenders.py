@@ -344,6 +344,25 @@ def to_uah(amount, cur):
 # «встановлення ділових відносин», «встановлення ціни» и т.п. — это не монтаж
 NOT_INSTALL = re.compile(r"встановлен\w*\s+(ділових|договірних|партнерських|господарських|відносин|цін|ціни|термін|строк|вимог|порядк|факт|особ|контакт)\w*", re.I)
 
+WORK_KIND = {"install": "🛠 <b>Монтаж</b> (с установкой)", "supply": "📦 <b>Поставка</b> (без монтажа)",
+             "services": "🔧 <b>Услуги</b>", "unclear": "❓ <b>Поставка или монтаж — не указано</b>, смотрите документацию"}
+
+
+def work_kind(t, cfg):
+    """install / supply / services / unclear — что именно заказывают."""
+    head, items = tender_texts(t)
+    if cfg["_install"].search(NOT_INSTALL.sub(" ", head + " " + " ".join(items))):
+        return "install"
+    cat = proc_category(t)
+    if cat == "works":
+        return "install"
+    if cat == "services":
+        return "services"
+    if cat == "goods" or t.get("_pieces"):
+        return "supply"
+    return "unclear"
+
+
 def proc_category(t):
     """goods / works / services. У планов поля нет — определяем по CPV: 45… работы, 50… и выше услуги."""
     if t.get("mainProcurementCategory"):
@@ -955,7 +974,9 @@ def parse_ua_date(s):
 def match_commercial(t, cfg):
     """Как match_tender, но правило по региону своё: Одесская область — всё подходящее,
     другие области — только главные категории (СЭС, гибридные станции, АКБ)."""
-    c2 = dict(cfg, only_home=False, outside_min_uah=0, skip_method_types=[])
+    supply_ok = (cfg.get("commercial") or {}).get("supply", True)
+    c2 = dict(cfg, only_home=False, outside_min_uah=0, skip_method_types=[],
+              skip_goods=False if supply_ok else cfg.get("skip_goods"))
     ok, reasons, home, uah, why = match_tender(t, c2)
     if not ok and why == "чистая поставка товара без монтажа" and (cfg.get("commercial") or {}).get("check_unclear", True):
         # «Б»: станция/комплект СЭС в Одесской области, монтаж не упомянут — присылаем с пометкой «проверить»
@@ -987,6 +1008,8 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
         lines.append("🟢 Deye — наше оборудование")
     if t.get("_unclear"):
         lines.append("⚠️ Монтаж не указан — проверьте документацию: возможно, только поставка")
+    else:
+        lines.append(WORK_KIND[work_kind(t, cfg)])
     pe = t.get("procuringEntity") or {}
     amount, cur, _ = tender_value(t)
     lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
@@ -997,8 +1020,6 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     if not home:
         lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
     lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
-    if PROC_CATEGORY.get(proc_category(t)):
-        lines.append(PROC_CATEGORY[proc_category(t)])
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
     lines += extra
     lines += ["", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
@@ -1006,6 +1027,8 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
 
 
 def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
+    if key in st.get("comm_sent", {}):
+        return False  # уже присылали
     ok, reasons, home, uah, why = match_commercial(t, cfg)
     if not ok:
         return False
@@ -1761,6 +1784,7 @@ def mail_scan(st, cfg, tg):
                 cat, main = tender_category(t, cfg)
                 lines = [f"📧 <b>Тендер из рассылки</b> · {esc(domain)}",
                          f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b>" + (" · Одесская область" if home else ""),
+                         WORK_KIND[work_kind(t, cfg)],
                          "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
                          f"✉️ Письмо: {esc(short(subject, 150))}", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
                 url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
@@ -1891,6 +1915,7 @@ HELP = """<b>Бот тендеров Solaris</b>
 💼 Донорские тендеры для Украины (Contracts Finder, ПРООН)
 📧 Тендеры из рассылок площадок, на которые подписан Solaris (SmartTender, ЕБРР, Mercell…)
 🔥 — СЭС и гибридные станции; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Поставка без монтажа не присылается
+🛠 Монтаж / 📦 Поставка / ❓ не указано — вторая строка карточки: что именно заказывают
 🏆 Итоги — ответом на карточку тендера: победитель и цена (E-Tender, ПРООН, Contracts Finder); у Zakupivli.Pro — только «завершена / отменена», победителя площадка не показывает
 📈 По понедельникам — сводка недели: что нашли, кто выиграл, кто чаще всего выигрывает за 90 дней. Туда же входят госзакупки СЭС в Одесской области (Prozorro) — только для понимания рынка, отдельными сообщениями они не приходят
 
@@ -2146,6 +2171,17 @@ def main():
     tg = TG()
     if st.pop("_corrupt", False):
         tg.send("⚠️ Память бота тендеров повреждена, начинаю с чистого листа (могут повториться тендеры за последние дни).")
+    if not st.get("mig_supply_0312"):
+        st["mig_supply_0312"] = True
+        for k in ("etf5c9b9f659014cde99e5cb94f95a9fde", "ml056855bab69cefc1dfdb"):
+            st.get("comm_sent", {}).pop(k, None)
+        # пересмотреть открытые тендеры: раньше поставка отсеивалась, теперь приходит с пометкой
+        for src in ("etender", "zakupivli"):
+            (st.get(src) or {}).pop("seen", None)
+        ms = st.get("mail") or {}
+        if ms.get("last_uid"):
+            ms["last_uid"] = min(int(ms["last_uid"]), 7)   # перечитать письмо «Столичний млин»
+        (st.get("commercial") or {}).pop("last", None)
     if mode == "help":
         tg.send(HELP)
         return

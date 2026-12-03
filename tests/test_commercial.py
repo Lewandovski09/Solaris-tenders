@@ -87,12 +87,13 @@ T.http = fake_http
 T.TG.send = lambda self, text, buttons=None, chat=None, reply_to=None: sent.append((text, buttons)) or len(sent)
 st = {}
 T.commercial_scan(st, cfg, T.TG())
-titles = [t.split("\n")[3] for t, _ in sent]
+titles = [t.split("\n")[4] for t, _ in sent]
 for t, b in sent:
     print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
-assert len(sent) == 6, titles
+assert len(sent) == 8, titles   # с 03.12 поставка тоже приходит, с пометкой
+assert sum("Поставка</b> (без монтажа)" in t for t, _ in sent) == 2 and not any("Щітка" in t for t, _ in sent)
 assert any("UNDP" in t and "hospitals in Odesa" in t and "Одеська" in t for t, _ in sent)
-assert any("Донорский" in t and "hospital in Odesa" in t for t, _ in sent)   # монтаж в Одессе — да; поставка модулей — нет
+assert any("Донорский" in t and "hospital in Odesa" in t and "Монтаж</b>" in t for t, _ in sent)
 assert any("E-Tender" in t and "Одеса" in t and "50 кВт" in t for t, _ in sent)
 assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)
 assert any("Одеська обл" in t for t, _ in sent if "гібридної" in t)

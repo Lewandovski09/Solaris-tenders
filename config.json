@@ -153,7 +153,7 @@
     "пральн",
     "холодильн",
     "комп.ютер",
-    "ролик"
+    "ролик", "щітк", "очищенн\\w* (сонячних )?панел", "мийк", "павербанк", "повербанк", "ноутбук"
   ],
   "exclude_only_electricity_cpv": [
     "0931"
@@ -211,6 +211,7 @@
     "interval_min": 60,
     "main_anywhere": true,
     "check_unclear": true,
+    "supply": true,
     "zakupivli_max_pages": 12,
     "etender": true,
     "etender_max_pages": 6,

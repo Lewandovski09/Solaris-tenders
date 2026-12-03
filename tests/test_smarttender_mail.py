@@ -39,7 +39,8 @@ it = T.smarttender_mail(subj, letter, [("https://track.smarttender.biz/sl/abc/",
 assert it["num"] == "34101969" and it["url"] == "https://track.smarttender.biz/sl/abc/" and it["end"].day == 4
 assert len(it["t"]["items"]) == 2, it["t"]["items"]   # телефон 0 800 75 10 10 — не позиция
 ok, reasons, home, uah, why = T.match_commercial(it["t"], cfg)
-assert not ok and "поставка" in why, why
+assert ok and T.work_kind(it["t"], cfg) == "supply", why     # с 03.12 поставка приходит с пометкой «Поставка»
+assert "Поставка</b> (без монтажа)" in T.commercial_message(it["t"], "SmartTender", "https://x", reasons, home, None, [], cfg)
 
 # 4. служебные письма (регистрация и т.п.) — ничего
 assert T.smarttender_mail("Реєстрація на SmartTender пройшла успішно!", "Вітаємо!", []) == []
@@ -50,11 +51,8 @@ t = {"title": "Комплект обладнання сонячної елект
      "value": {}, "procuringEntity": {"name": "ТОВ Агро", "address": {"region": "Одеська область"}},
      "items": [{"description": "Комплект СЕС", "classification": {"id": "09331000-8"}}]}
 ok, *_ = T.match_commercial(t, cfg)
-assert ok and t.get("_unclear"), t
-assert "Монтаж не указан" in T.commercial_message(t, "E-Tender", "https://x", ["CPV"], True, None, [], cfg)
-# та же, но в Киеве — нет; и «Поставка …» — нет
-t2 = dict(t, procuringEntity={"name": "ТОВ", "address": {"region": "Київська область"}}); t2.pop("_unclear", None)
-assert not T.match_commercial(t2, cfg)[0]
-t3 = dict(t, title="Поставка комплекту сонячної електростанції"); t3.pop("_unclear", None)
-assert not T.match_commercial(t3, cfg)[0]
-print("Сомнительные с пометкой — ОК")
+assert ok and T.work_kind(t, cfg) == "supply"   # CPV 09331 — товар: помечается «Поставка»
+t4 = dict(t, title="Сонячна електростанція 30 кВт для складу", items=[{"description": "СЕС", "classification": {"id": ""}}])
+assert T.match_commercial(t4, cfg)[0] and T.work_kind(t4, cfg) == "unclear"
+assert "не указано" in T.commercial_message(t4, "E-Tender", "https://x", ["слово"], True, None, [], cfg)
+print("Пометки Поставка / Монтаж / не указано — ОК")
