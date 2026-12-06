@@ -254,6 +254,15 @@ def alert_once(st, tg, key, text, every_hours=12):
 
 # ---------------------------------------------------------------- фильтр
 
+# «генератор інверторний», «інверторних бензинових генераторів» — это генератор, а не инвертор:
+# слово «інвертор» в таком сочетании не делает тендер гибридной станцией и не сопоставляется с прайсом инверторов
+GEN_INV = re.compile(r"(генератор\w*(?:\s+[\w'’-]+){0,2}?\s+)інверторн\w*|інверторн\w*((?:\s+[\w'’-]+){0,2}?\s+генератор)", re.I)
+
+
+def no_gen_inverter(s):
+    return GEN_INV.sub(lambda m: (m.group(1) or "") + "_" + (m.group(2) or ""), s or "")
+
+
 def tender_texts(t):
     """Текст для поиска слов: название, описание, лоты и позиции.
 
@@ -265,7 +274,7 @@ def tender_texts(t):
     for lot in t.get("lots") or []:
         head += [lot.get("title"), lot.get("description")]
     items = [" ".join(filter(None, [it.get("description"), it.get("description_en")])) for it in t.get("items") or []]
-    return " \n ".join(p for p in head if p).lower(), [i.lower() for i in items if i]
+    return no_gen_inverter(" \n ".join(p for p in head if p).lower()), [no_gen_inverter(i.lower()) for i in items if i]
 
 
 def text_hits(t, cfg):
@@ -1094,7 +1103,7 @@ def price_match(name, rows):
                 best = (len(core), r)
     if best:
         return best[1], "модель"
-    low = name.lower()
+    low = no_gen_inverter(name.lower())
     cands = []
     if re.search(r"інвертор|инвертор|inverter", low):
         kw = _kw(name)
@@ -1228,6 +1237,10 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     ok, reasons, home, uah, why = match_commercial(t, cfg)
     if ok and (cfg.get("pricing") or {}).get("enabled") and work_kind(t, cfg) == "supply":
         c = supply_calc(t, cfg)
+        if c is None and PRICES["err"] and "PRICE_SHEET_URL" not in PRICES["err"]:
+            alert_once(st, tg, "price_sheet", "⚠️ Таблица цен «Цены Вайбера» не открылась ("
+                       + esc(PRICES["err"]) + "). Тендеры на поставку приходят без расчёта прибыли. "
+                       "Проверьте секрет PRICE_SHEET_URL и доступ к таблице по ссылке.", every_hours=24)
         if c is not None:
             if not c["ok"]:
                 log("Поставка не проходит по прибыли:", short(t.get("title"), 80), "—", c["why"])

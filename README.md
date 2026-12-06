@@ -137,6 +137,8 @@ Actions → tenders → Run workflow:
 
 `python tests/test_pricing.py` — поставка: расчёт по прайсу, маржа 10% и прибыль от 800 $ (цены в тесте выдуманные).
 
+`python tests/test_generator.py` — «генератор інверторний» не считается инвертором: не гибридная станция и не цена инвертора из прайса.
+
 `python tests/test_market.py` — итоги и рынок: тихий Prozorro, итоги E-Tender / Zakupivli.Pro / ПРООН, сводка недели.
 
 `python tests/test_mail.py` — письма-рассылки: только ярлык Tenders, разбор на тендеры, без повторов.
