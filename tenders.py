@@ -998,6 +998,202 @@ def match_commercial(t, cfg):
     return False, reasons, home, uah, "коммерческий, не Одесская область и не главная категория"
 
 
+# ---------------------------------------------------------------- расчёт прибыли по прайсу Viber (поставка)
+
+PRICES = {"rows": None, "date": "", "err": ""}
+
+
+def _num(s):
+    s = re.sub(r"[^\d.,]", "", str(s or "")).replace(",", ".")
+    try:
+        return float(s) if s else None
+    except ValueError:
+        return None
+
+
+def load_prices(cfg):
+    """Лист «Цены Вайбера» из Google-таблицы (CSV по ссылке из секрета PRICE_SHEET_URL).
+    Строки: товар, характеристики, группа, последняя цена $, наличие."""
+    if PRICES["rows"] is not None or PRICES["err"]:
+        return PRICES["rows"]
+    url = os.environ.get("PRICE_SHEET_URL", "").strip()
+    if not url:
+        PRICES["err"] = "нет PRICE_SHEET_URL"
+        return None
+    m = re.search(r"/d/([\w-]+)", url)
+    gid = (re.search(r"gid=(\d+)", url) or [None, (cfg.get("pricing") or {}).get("sheet_gid", "0")])[1]
+    if m and "export" not in url:
+        url = f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv&gid={gid}"
+    try:
+        import csv, io
+        text = http(url, headers={"Accept": "text/csv"}, timeout=40).decode("utf-8", "replace")
+        rows = list(csv.reader(io.StringIO(text)))
+    except Exception as e:
+        PRICES["err"] = f"таблица цен не загрузилась: {e}"
+        log(PRICES["err"])
+        return None
+    head = next((i for i, r in enumerate(rows) if r and r[0].strip() == "Товар"), None)
+    if head is None:
+        PRICES["err"] = "в таблице цен нет строки «Товар»"
+        return None
+    h = [c.strip() for c in rows[head]]
+    ip = next((i for i, c in enumerate(h) if c.startswith("Последняя цена")), None)
+    ist = next((i for i, c in enumerate(h) if c.startswith("Наличие")), None)
+    dates = [c for c in h[2:ip or len(h)] if re.match(r"\d{2}\.\d{2}", c)]
+    PRICES["date"] = dates[-1] if dates else ""
+    out, group = [], ""
+    for r in rows[head + 1:]:
+        r = r + [""] * (len(h) - len(r))
+        name = r[0].strip()
+        if not name:
+            continue
+        price = _num(r[ip]) if ip is not None else None
+        if not price and not any(x.strip() for x in r[1:]):
+            group = name
+            continue
+        if not price:
+            continue
+        out.append({"name": name, "spec": r[1].strip(), "group": group, "price": price,
+                    "stock": (r[ist].strip() if ist is not None else "")})
+    PRICES["rows"] = out
+    log(f"Прайс Viber: {len(out)} позиций, цены на {PRICES['date']}")
+    return out
+
+
+def _flat(s):
+    return re.sub(r"[^A-Z0-9]", "", (s or "").upper().replace("К", "K").replace("С", "C").replace("Е", "E").replace("Р", "P"))
+
+
+def _kw(text):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:кВт|kw|квт)(?!\s*[·*.]?\s*(?:ч|год|h))", text, re.I)
+    if m:
+        return float(m.group(1).replace(",", "."))
+    m = re.search(r"\bSUN-?(\d+(?:\.\d+)?)K", text, re.I)
+    return float(m.group(1)) if m else None
+
+
+def _kwh(text):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:кВт\s*[·*.]?\s*(?:год|ч)|kwh|квтч|квт\*?год)", text, re.I)
+    if m:
+        return float(m.group(1).replace(",", "."))
+    v = re.search(r"(\d+(?:[.,]\d+)?)\s*[VВ]\b", text)
+    a = re.search(r"(\d+)\s*(?:Ah|А\s*·?\s*г|Ач|А·ч|AH)", text, re.I)
+    if v and a:
+        return round(float(v.group(1).replace(",", ".")) * float(a.group(1)) / 1000, 2)
+    return None
+
+
+def price_match(name, rows):
+    """Строка прайса для позиции тендера: сначала точная модель, потом подбор по мощности/ёмкости."""
+    fl = _flat(name)
+    best = None
+    for r in rows:
+        for tok in re.findall(r"[A-Za-z][\w.]*-[\w.\-/]+|[A-Z]{2,}\d{3,}[\w-]*", r["name"]):
+            core = _flat("-".join(tok.split("/")[0].split("-")[:3]))
+            if len(core) >= 6 and core in fl and (best is None or len(core) > best[0]):
+                best = (len(core), r)
+    if best:
+        return best[1], "модель"
+    low = name.lower()
+    cands = []
+    if re.search(r"інвертор|инвертор|inverter", low):
+        kw = _kw(name)
+        three = bool(re.search(r"3\s*-?\s*ф|трифаз|трёхфаз|three", low))
+        off = bool(re.search(r"автоном|off-?grid", low))
+        for r in rows:
+            g = r["group"].lower()
+            if "инвертор" not in g or (off != ("off-grid" in g or "автоном" in g)):
+                continue
+            if not off and three != ("3 фаз" in g):
+                continue
+            if kw and _kw(r["spec"] + " " + r["name"]) == kw:
+                if "deye" in low and "deye" not in (g + r["name"].lower()) and not r["name"].startswith("SUN"):
+                    continue
+                cands.append(r)
+    elif re.search(r"акумулятор|аккумулятор|батаре|акб|battery|lifepo", low):
+        need = _kwh(name)
+        for r in rows:
+            if "аккумулятор" not in r["group"].lower():
+                continue
+            have = _kwh(r["spec"])
+            if need and have and abs(have - need) / need <= 0.1:
+                cands.append(r)
+    elif re.search(r"панел|модул|panel|module", low):
+        w = re.search(r"(\d{3})\s*(?:Вт|W)\b", name)
+        for r in rows:
+            if "панел" not in r["group"].lower():
+                continue
+            rw = re.search(r"(\d{3})\s*Вт", r["spec"])
+            if w and rw and int(rw.group(1)) >= int(w.group(1)):
+                cands.append(r)
+    if cands:
+        return min(cands, key=lambda r: r["price"]), "аналог"
+    return None, ""
+
+
+def _positions(t):
+    pos = t.get("_positions")
+    if pos:
+        return pos
+    title = t.get("title") or ""
+    m = re.search(r"(\d+)\s*(?:шт|штук|од\.)", title)
+    return [(title, int(m.group(1)) if m else 1)]
+
+
+def supply_calc(t, cfg):
+    """Закупка по прайсу + доставка %, минимальная цена для маржи и прибыли. None — посчитать нельзя."""
+    pc = cfg.get("pricing") or {}
+    rows = load_prices(cfg)
+    if not rows:
+        return None
+    lines, missing, cost = [], [], 0.0
+    for name, qty in _positions(t):
+        qty = qty or 1
+        r, how = price_match(name, rows)
+        if not r:
+            missing.append(name)
+            continue
+        cost += r["price"] * qty
+        lines.append(f"{qty:g} × {r['name']} — {r['price']:,.0f} $" + (" (аналог)" if how == "аналог" else "")
+                     + ("" if not r["stock"] or r["stock"].startswith(("Есть", "В прайсе", "Цена есть")) else f", {r['stock'].lower()}"))
+    if not cost:
+        return {"ok": False, "missing": missing, "why": "позиций нет в прайсе"}
+    deliv = cost * pc.get("delivery_pct", 2) / 100
+    base = cost + deliv
+    profit_need = max(base * pc.get("margin_pct", 10) / 100, pc.get("min_profit_usd", 800))
+    min_sell = base + profit_need
+    amount, cur, _ = tender_value(t)
+    budget = (to_uah(amount, cur) / RATES["USD"]) if amount else None
+    if budget:
+        ok = budget >= min_sell
+        why = "" if ok else f"бюджет {budget:.0f} $ меньше нужных {min_sell:.0f} $"
+    else:
+        ok = base * pc.get("margin_pct", 10) / 100 >= pc.get("min_profit_usd", 800)
+        why = "" if ok else f"заказ по прайсу {base:.0f} $ — при марже {pc.get('margin_pct', 10)}% прибыль меньше {pc.get('min_profit_usd', 800)} $"
+    return {"ok": ok, "why": why, "cost": cost, "deliv": deliv, "base": base, "min_sell": min_sell,
+            "budget": budget, "lines": lines, "missing": missing}
+
+
+def calc_lines(c, cfg):
+    pc = cfg.get("pricing") or {}
+    usd = RATES["USD"]
+    out = [f"💵 <b>Расчёт по прайсу Viber</b> ({esc(PRICES['date'])}):"]
+    out += [f"• {esc(short(l, 110))}" for l in c["lines"][:6]]
+    if len(c["lines"]) > 6:
+        out.append(f"• … и ещё {len(c['lines']) - 6}")
+    out.append(f"Закупка {c['cost']:,.0f} $ + доставка {pc.get('delivery_pct', 2):g}% {c['deliv']:,.0f} $ = {c['base']:,.0f} $")
+    out.append(f"➡️ Ставить не ниже <b>{c['min_sell']:,.0f} $ ≈ {c['min_sell'] * usd:,.0f} грн</b> "
+               f"(маржа ≥{pc.get('margin_pct', 10):g}%, прибыль ≥{pc.get('min_profit_usd', 800):g} $)")
+    if c["budget"]:
+        pr = c["budget"] - c["base"]
+        out.append(f"📈 Бюджет заказчика {c['budget']:,.0f} $ → прибыль до {pr:,.0f} $ ({pr / c['base'] * 100:.0f}%)")
+    if c["missing"]:
+        out.append("⚠️ Нет в прайсе, посчитать отдельно: " + esc(short("; ".join(c["missing"]), 200)))
+    out.append(f"ℹ️ Курс НБУ {usd:.2f}; НДС не учитывался — сверьте, с НДС ли цены в прайсе и в тендере")
+    return [re.sub(r"(\d),(?=\d{3}\b)", r"\1 ", l) for l in out]
+
+
+
 def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     cat, main = tender_category(t, cfg)
     where = "Одесская область" if home else "другая область"
@@ -1030,6 +1226,13 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     if key in st.get("comm_sent", {}):
         return False  # уже присылали
     ok, reasons, home, uah, why = match_commercial(t, cfg)
+    if ok and (cfg.get("pricing") or {}).get("enabled") and work_kind(t, cfg) == "supply":
+        c = supply_calc(t, cfg)
+        if c is not None:
+            if not c["ok"]:
+                log("Поставка не проходит по прибыли:", short(t.get("title"), 80), "—", c["why"])
+                return False
+            extra = list(extra) + [""] + calc_lines(c, cfg)
     if not ok:
         return False
     if deadline and deadline < datetime.now(timezone.utc):
@@ -1115,9 +1318,18 @@ def zakupivli_parse_detail(html_text):
     txt = re.sub(r"<[^>]+>", "\n", html_text)
     txt = html.unescape(re.sub(r"[ \t]+", " ", txt))
     lines = [l.strip() for l in txt.split("\n") if l.strip()]
-    addr, cpvs, places = "", [], []
+    addr, cpvs, places, positions = "", [], [], []
     for i, l in enumerate(lines):
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if l == "Код CPV:" and i >= 1:
+            name = lines[i - 1]
+            q = None
+            for j in range(i + 1, min(i + 8, len(lines))):
+                if lines[j] == "Кількість:" and j + 1 < len(lines):
+                    q = _num(re.match(r"[\d\s.,]+", lines[j + 1]).group(0)) if re.match(r"[\d\s.,]+", lines[j + 1]) else None
+                    break
+            if not re.match(r"^(Назва|№|Кількість)", name):
+                positions.append((name, q or 1))
         if l == "Адреса:" and not addr:
             addr = nxt
         elif l == "Код CPV:":
@@ -1126,7 +1338,7 @@ def zakupivli_parse_detail(html_text):
                 cpvs.append(m.group(1))
         elif l == "Місце доставки:":
             places.append(nxt)
-    return {"address": addr, "cpvs": cpvs, "places": places}
+    return {"address": addr, "cpvs": cpvs, "places": places, "positions": positions}
 
 
 def zakupivli_scan(st, cfg, tg):
@@ -1159,7 +1371,8 @@ def zakupivli_scan(st, cfg, tg):
                  "procuringEntity": {"name": r["company"], "address": {"region": short(d["address"], 120)}},
                  "items": [{"description": r["title"], "classification": {"id": c},
                             "deliveryAddress": {"region": p}} for c, p in
-                           zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))]}
+                           zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))],
+                 "_positions": d.get("positions") or []}
             if any(w in region.lower() for w in cfg["home_region_words"]):
                 t["procuringEntity"]["address"]["region"] = short(region, 150)
             res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
@@ -1231,7 +1444,10 @@ def etender_scan(st, cfg, tg):
             t = {"title": x.get("title"), "description": d.get("description"), "procurementMethodType": "commercial",
                  "value": {"amount": amount, "currency": x.get("publicBudgetCurrencyCode") or "UAH"},
                  "procuringEntity": {"name": x.get("organizationFullName"), "address": {"region": region}},
-                 "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])]}
+                 "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])],
+                 "_positions": [((i.get("description") or i.get("title") or "").strip(), _num(i.get("quantity")) or 1)
+                                for lot in d.get("lots") or [] for i in lot.get("items") or []
+                                if (i.get("description") or i.get("title"))]}
             url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
             res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
                                   ["🆓 Участие бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
@@ -1662,6 +1878,7 @@ def smarttender_mail(subject, text, links):
     addr = re.search(r"Адреса:\s*([^\n]+?)(?:\s+МФО|\n|$)", flat)
     lots = re.findall(r"^\s*\d+\s+(.+?)\s+(\d+\s*(?:штук\w*|шт\.?|компл\w*|послуг\w*|кВт\w*|\w+)?)\s*$", flat, re.M)
     lots = [(a.strip(), b.strip()) for a, b in lots if len(a) > 5 and re.search(r"[A-Za-zА-Яа-яІіЇїЄє]{3}", a)][:10]
+    positions = [(a, _num(re.match(r"\d+", q).group(0)) if re.match(r"\d+", q) else 1) for a, q in lots]
     # все позиции — оборудование «N штук» → это поставка (монтаж Solaris интересен, чистая поставка — нет)
     goods = bool(lots) and all(re.match(r"\d+\s*(штук|шт)", q) for _, q in lots)
     lots = [f"{a} — {q}" for a, q in lots]
@@ -1673,7 +1890,7 @@ def smarttender_mail(subject, text, links):
         mm = re.search(r"([А-ЯІЇЄҐ][\w'’-]+ська область|Одес\w*|Київ)", a)
         region = mm.group(1) if mm else a
     t = {"title": title, "description": "\n".join(lots), "procurementMethodType": "commercial", "value": {},
-         "mainProcurementCategory": "goods" if goods else None, "_pieces": goods,
+         "mainProcurementCategory": "goods" if goods else None, "_pieces": goods, "_positions": positions,
          "procuringEntity": {"name": org.group(1) if org else "", "address": {"region": region}},
          "items": [{"description": l, "classification": {"id": ""}} for l in lots] or [{"description": title, "classification": {"id": ""}}]}
     extra = []
