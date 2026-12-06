@@ -1755,6 +1755,10 @@ def commercial_scan(st, cfg, tg):
     if now_ts() - com.get("last", 0) < cc.get("interval_min", 60) * 60:
         return
     com["last"] = now_ts()
+    if (cfg.get("pricing") or {}).get("enabled") and os.environ.get("PRICE_SHEET_URL"):
+        if load_prices(cfg) is None:
+            alert_once(st, tg, "prices", f"⚠️ Прайс Viber не загрузился ({esc(PRICES['err'])}). "
+                       "Поставка приходит без проверки прибыли — проверьте, открыта ли таблица по ссылке.", 24)
     names = {"smarttender": "SmartTender", "zakupivli": "Zakupivli.Pro", "etender": "E-Tender",
              "contracts_finder": "Contracts Finder", "undp": "UNDP Україна", "results": "Итоги тендеров",
              "undp_awards": "UNDP (итоги)", "cf_awards": "Contracts Finder (итоги)"}
