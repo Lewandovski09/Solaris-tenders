@@ -3182,8 +3182,11 @@ def main():
         for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
             try:
                 if "zakupivli.pro" in a:
-                    d = zakupivli_parse_detail(http(a, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+                    page = http(a, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
+                    d = zakupivli_parse_detail(page)
                     t = {"_texts": [("страница тендера", d["text"])], "_docs": d["docs"]}
+                    log("  ссылки на файлы:", sorted(set(re.findall(r'href="([^"]*(?:files|download|document|attach)[^"]*)"', page, re.I)))[:10])
+                    log("  текст:", " | ".join(l for l in d["text"].split("\n") if re.search(r"(?i)кВт|Вт\b|документ|файл|кошторис|панел|інвертор|акумулят", l))[:1500])
                 else:
                     a = a.split("id=")[-1]
                     d = etender_get(a)
