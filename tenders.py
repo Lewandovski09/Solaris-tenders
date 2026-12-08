@@ -1375,7 +1375,7 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
               f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"]
     reg = region_label(t)
     if reg:
-        lines.append(f"📍 {esc(short(reg, 150))}")
+        lines.append(f"📍 Адрес заказчика: {esc(short(reg, 150))}")
     place, psrc, checked = t.get("_place") or (None, None, 0)
     if place:
         lines.append(f"🎯 Объект: <b>{esc(place)}</b>")
@@ -1617,10 +1617,23 @@ def _walk_doc_urls(obj, out):
     return out
 
 
+def et_street(a):
+    """«ВУЛИЦЯ МЕЖИГІРСЬКА, будинок 87 Б» → «вул. Межигірська, 87 Б»."""
+    a = re.sub(r"\s+", " ", str(a or "")).strip()
+    if not a:
+        return ""
+    if a.isupper() or re.search(r"[А-ЯІЇЄҐ]{4,}", a):
+        a = " ".join(w.capitalize() if re.search(r"[А-ЯІЇЄҐ]{2,}", w) else w for w in a.split(" "))
+    for k, v in (("вулиця", "вул."), ("проспект", "просп."), ("провулок", "пров."), ("бульвар", "бульв."),
+                 ("площа", "пл."), ("будинок", ""), ("буд.", ""), ("офіс", "оф."), ("квартира", "кв.")):
+        a = re.sub(r"(?i)\b" + re.escape(k) + r"(?=\s|$)", v, a)
+    return re.sub(r"\s+,", ",", re.sub(r"\s{2,}", " ", a)).strip(" ,")
+
+
 def et_tender(x, d):
     """Тендер E-Tender из строки списка x и карточки d (GetTender)."""
     cpvs = _walk_cpvs(d.get("lots") or [], [])
-    region = ", ".join(filter(None, [d.get("cityTitle"), d.get("regionTitle")]))
+    region = ", ".join(filter(None, [et_street(d.get("addressStr")), d.get("cityTitle"), d.get("regionTitle")]))
     amount = x.get("publicBudget") or None
     t = {"title": x.get("title"), "description": d.get("description"), "procurementMethodType": "commercial",
          "value": {"amount": amount, "currency": x.get("publicBudgetCurrencyCode") or "UAH"},
