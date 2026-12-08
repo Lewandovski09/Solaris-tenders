@@ -2416,6 +2416,23 @@ def main():
         if ms.get("last_uid"):
             ms["last_uid"] = min(int(ms["last_uid"]), 7)   # перечитать письмо «Столичний млин»
         (st.get("commercial") or {}).pop("last", None)
+    if mode == "probe":  # временная диагностика: что отдают площадки по тендеру (только в журнал)
+        for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
+            try:
+                if a.startswith("http"):
+                    raw = http(a, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
+                    print("PAGE", a, len(raw))
+                    for m in sorted(set(re.findall(r'href="([^"]+)"', raw))):
+                        if re.search(r"(?i)doc|file|download|\.pdf|\.docx?|\.xlsx?|\.zip", m):
+                            print("  LINK", m[:200])
+                    for m in re.finditer(r"(?i)(місце|адрес|доставк|постав|об.?єкт)[^<]{0,160}", raw):
+                        print("  TXT", re.sub(r"\s+", " ", m.group(0))[:200])
+                else:
+                    d = json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8"))
+                    print("ETJSON", json.dumps(d, ensure_ascii=False)[:12000])
+            except Exception as e:
+                print("ERR", a, e)
+        return
     if mode == "help":
         tg.send(HELP)
         return
