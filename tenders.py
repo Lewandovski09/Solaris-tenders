@@ -1380,9 +1380,9 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     return "\n".join(lines)
 
 
-def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
-    if key in st.get("comm_sent", {}):
-        return False  # уже присылали
+def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
+    """Проверка фильтра, поиск места объекта, расчёт по прайсу и текст карточки.
+    Возвращает (текст или None, home)."""
     ok, reasons, home, uah, why = match_commercial(t, cfg)
     if (ok or why == "коммерческий, не Одесская область и не главная категория") and (cfg.get("commercial") or {}).get("locate", True):
         # где объект: по описанию и документации; объект в Одесской области — тендер считается одесским
@@ -1402,13 +1402,21 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
         if c is not None:
             if not c["ok"]:
                 log("Поставка не проходит по прибыли:", short(t.get("title"), 80), "—", c["why"])
-                return False
+                return None, home
             extra = list(extra) + [""] + calc_lines(c, cfg)
     if not ok:
-        return False
+        return None, home
+    return commercial_message(t, src, url, reasons, home, deadline, extra + [f"🆔 {esc(ident)}"], cfg), home
+
+
+def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
+    if key in st.get("comm_sent", {}):
+        return False  # уже присылали
     if deadline and deadline < datetime.now(timezone.utc):
         return False
-    text = commercial_message(t, src, url, reasons, home, deadline, extra + [f"🆔 {esc(ident)}"], cfg)
+    text, home = commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident)
+    if text is None:
+        return False
     mid = tg.send(text, vote_keyboard({}, url, "c" + key[:16]))
     if mid is None and not tg.dry:
         return None  # повторим в следующий раз
@@ -1514,6 +1522,22 @@ def zakupivli_parse_detail(html_text):
             "text": "\n".join(lines), "docs": docs}
 
 
+def zk_tender(r, d, cfg):
+    """Тендер Zakupivli.Pro из строки списка r и страницы d."""
+    region = " ".join([d["address"]] + d["places"])
+    t = {"title": r["title"], "procurementMethodType": "commercial",
+         "value": {"amount": r["amount"], "currency": "UAH"},
+         "procuringEntity": {"name": r["company"], "address": {"region": short(d["address"], 120)}},
+         "items": [{"description": r["title"], "classification": {"id": c},
+                    "deliveryAddress": {"region": p}} for c, p in
+                   zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))],
+         "_positions": d.get("positions") or [],
+         "_texts": [("страница тендера", d.get("text") or "")], "_docs": d.get("docs") or []}
+    if any(w in region.lower() for w in cfg["home_region_words"]):
+        t["procuringEntity"]["address"]["region"] = short(region, 150)
+    return t
+
+
 def zakupivli_scan(st, cfg, tg):
     cc = st.setdefault("zakupivli", {})
     seen = cc.setdefault("seen", {})
@@ -1538,17 +1562,7 @@ def zakupivli_scan(st, cfg, tg):
                 d = zakupivli_parse_detail(http(r["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
             except Exception:
                 continue
-            region = " ".join([d["address"]] + d["places"])
-            t = {"title": r["title"], "procurementMethodType": "commercial",
-                 "value": {"amount": r["amount"], "currency": "UAH"},
-                 "procuringEntity": {"name": r["company"], "address": {"region": short(d["address"], 120)}},
-                 "items": [{"description": r["title"], "classification": {"id": c},
-                            "deliveryAddress": {"region": p}} for c, p in
-                           zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))],
-                 "_positions": d.get("positions") or [],
-                 "_texts": [("страница тендера", d.get("text") or "")], "_docs": d.get("docs") or []}
-            if any(w in region.lower() for w in cfg["home_region_words"]):
-                t["procuringEntity"]["address"]["region"] = short(region, 150)
+            t = zk_tender(r, d, cfg)
             res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
                                   ["🆓 Участие бесплатное"], r["id"])
             if res is None:
@@ -1593,6 +1607,24 @@ def _walk_doc_urls(obj, out):
     return out
 
 
+def et_tender(x, d):
+    """Тендер E-Tender из строки списка x и карточки d (GetTender)."""
+    cpvs = _walk_cpvs(d.get("lots") or [], [])
+    region = ", ".join(filter(None, [d.get("cityTitle"), d.get("regionTitle")]))
+    amount = x.get("publicBudget") or None
+    t = {"title": x.get("title"), "description": d.get("description"), "procurementMethodType": "commercial",
+         "value": {"amount": amount, "currency": x.get("publicBudgetCurrencyCode") or "UAH"},
+         "procuringEntity": {"name": x.get("organizationFullName"), "address": {"region": region}},
+         "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])],
+         "_positions": [((i.get("description") or i.get("title") or "").strip(), _num(i.get("quantity")) or 1)
+                        for lot in d.get("lots") or [] for i in lot.get("items") or []
+                        if (i.get("description") or i.get("title"))]}
+    t["_texts"] = [("условия поставки", " ".join(filter(None, [str(lot.get("incotermsDescription") or "")
+                                                               for lot in d.get("lots") or []])))]
+    t["_docs"] = _walk_doc_urls([d.get("documents"), [lot.get("documents") for lot in d.get("lots") or []]], [])
+    return t
+
+
 def etender_scan(st, cfg, tg):
     cc = st.setdefault("etender", {})
     seen = cc.setdefault("seen", {})
@@ -1626,19 +1658,7 @@ def etender_scan(st, cfg, tg):
                 d = (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
             except Exception:
                 continue
-            cpvs = _walk_cpvs(d.get("lots") or [], [])
-            region = ", ".join(filter(None, [d.get("cityTitle"), d.get("regionTitle")]))
-            amount = x.get("publicBudget") or None
-            t = {"title": x.get("title"), "description": d.get("description"), "procurementMethodType": "commercial",
-                 "value": {"amount": amount, "currency": x.get("publicBudgetCurrencyCode") or "UAH"},
-                 "procuringEntity": {"name": x.get("organizationFullName"), "address": {"region": region}},
-                 "items": [{"description": x.get("title"), "classification": {"id": c}} for c, _ in (cpvs or [("", "")])],
-                 "_positions": [((i.get("description") or i.get("title") or "").strip(), _num(i.get("quantity")) or 1)
-                                for lot in d.get("lots") or [] for i in lot.get("items") or []
-                                if (i.get("description") or i.get("title"))]}
-            t["_texts"] = [("условия поставки", " ".join(filter(None, [str(lot.get("incotermsDescription") or "")
-                                                                       for lot in d.get("lots") or []])))]
-            t["_docs"] = _walk_doc_urls([d.get("documents"), [lot.get("documents") for lot in d.get("lots") or []]], [])
+            t = et_tender(x, d)
             url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
             res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
                                   ["🆓 Участие бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
@@ -2469,6 +2489,59 @@ def cleanup(st, cfg, tg, extra_ids):
             + ("" if deleted == len(mids) else f" Не удалось удалить {len(mids) - deleted} — Telegram не даёт боту удалять сообщения старше 48 часов, их можно удалить вручную."))
 
 
+def relocate(st, cfg, tg, arg):
+    """Пересобирает уже присланные карточки Zakupivli.Pro / E-Tender (место объекта, ярлыки) и правит сообщения.
+    arg — номера тендеров (R-UA-…, UA-…) через запятую."""
+    want = [x.strip() for x in (arg or "").split(",") if x.strip()]
+    done = 0
+    for key, rec in list(st.get("comm_sent", {}).items()):
+        if not rec.get("mid") or not any(w in (rec.get("tid"), key) for w in want):
+            continue
+        try:
+            if key.startswith("zk"):
+                row = None
+                for page in range(1, 20):
+                    rows = zakupivli_parse_list(http(f"https://zakupivli.pro/commercial/tenders?p={page}",
+                                                     headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+                    row = next((r for r in rows if r["id"] == rec["tid"]), None)
+                    if row or not rows:
+                        break
+                if not row:
+                    log("Обновление карточки: не нашёл в списке Zakupivli.Pro", rec["tid"])
+                    continue
+                d = zakupivli_parse_detail(http(row["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+                t, extra, end = zk_tender(row, d, cfg), ["🆓 Участие бесплатное"], row["end"]
+            elif key.startswith("et"):
+                d = (json.loads(http(ETENDER_API + "GetTender", data={"id": key[2:]}, timeout=40).decode("utf-8")).get("result")) or {}
+                x = {"title": d.get("title"), "organizationFullName": d.get("bidOrganizerTitle"),
+                     "publicBudget": d.get("lotBudget") or None, "publicBudgetCurrencyCode": d.get("lotBudgetCurrencyCode")}
+                t = et_tender(x, d)
+                extra = ["🆓 Участие бесплатное" if not d.get("isPaidParticipation") else "💳 Участие платное"]
+                end = parse_dt(rec.get("end"))
+            else:
+                log("Обновление карточки: площадка не поддерживается", key)
+                continue
+            text, home = commercial_card(st, cfg, tg, t, rec["src"], rec["url"], end, extra, rec["tid"])
+            if text is None:
+                log("Обновление карточки: тендер больше не проходит фильтр", rec["tid"])
+                continue
+            pl, _, checked = t.get("_place") or (None, None, 0)
+            text += (f"\n\n🔄 <i>Карточка обновлена {datetime.now(KYIV):%d.%m %H:%M}: "
+                     + ("место объекта найдено" if pl else
+                        f"место объекта проверено — в открытых данных{f' и документах ({checked})' if checked else ''} его нет")
+                     + "</i>")
+            r = tg.call("editMessageText", {"chat_id": tg.chat, "message_id": rec["mid"], "text": text[:4090],
+                                            "parse_mode": "HTML", "disable_web_page_preview": True,
+                                            "reply_markup": {"inline_keyboard": vote_keyboard(rec, rec["url"], "c" + key[:16])}})
+            if r and r.get("ok"):
+                done += 1
+                rec["home"], rec["cat"] = home, tender_category(t, cfg)[0]
+            log("Обновление карточки:", rec["tid"], "→", (t.get("_place") or ("—",))[0], "| ok" if r and r.get("ok") else "| не изменено")
+        except Exception as e:
+            log("Обновление карточки:", rec.get("tid"), type(e).__name__, e)
+    log(f"Обновлено карточек: {done}")
+
+
 def refresh(st, cfg, tg):
     """Разово: на уже присланные тендеры Одесской области вешает кнопки, а тендеры, которые теперь
     отсекаются фильтром (например, Prozorro Market), удаляет из группы."""
@@ -2638,6 +2711,10 @@ def main():
         return
     if mode == "cleanup":
         cleanup(st, cfg, tg, os.environ.get("ARG", ""))
+        save_state(st)
+        return
+    if mode == "relocate":
+        relocate(st, cfg, tg, os.environ.get("ARG", ""))
         save_state(st)
         return
     if mode == "refresh":

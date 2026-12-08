@@ -9,7 +9,7 @@ on:
         description: "check — проверка, test — тест, help — памятка, status — состояние, setup — меню, refresh — кнопки на старые тендеры, weekly — сводка сейчас"
         default: check
         type: choice
-        options: [check, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where]
+        options: [check, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where, relocate]
       arg:
         description: "Для cleanup: id тендеров Prozorro через запятую. Для where: ссылки Zakupivli.Pro или id E-Tender через запятую"
         default: ""
@@ -55,7 +55,7 @@ jobs:
         run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
 
       - name: Сохранить память бота
-        if: success() && contains(fromJSON('["check","commercial","cleanup","refresh","purge_gov","delete"]'), github.event.inputs.mode || 'check')
+        if: success() && contains(fromJSON('["check","commercial","cleanup","refresh","purge_gov","delete","relocate"]'), github.event.inputs.mode || 'check')
         run: |
           cd state
           git init -q
