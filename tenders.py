@@ -1399,9 +1399,6 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
               f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"]
     place, psrc, checked = t.get("_place") or (None, None, 0)
-    reg = short_address(region_label(t), brief=bool(place))
-    if reg:
-        lines.append(f"📍 {'Заказчик из' if place else 'Адрес заказчика'}: {esc(short(reg, 150))}")
     if place:
         lines.append(f"🎯 Объект: <b>{esc(place)}</b>"
                      + (f" <i>(из файла {esc(psrc.split('«', 1)[-1].rstrip('»'))})</i>" if (psrc or "").startswith("документ") else ""))
