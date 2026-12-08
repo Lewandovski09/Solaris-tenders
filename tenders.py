@@ -2603,6 +2603,8 @@ def relocate(st, cfg, tg, arg):
             else:
                 log("Обновление карточки: площадка не поддерживается", key)
                 continue
+            if rec.get("place_manual"):
+                t["_place"] = (rec["place_manual"], rec.get("place_src") or "документация", 0)
             text, home = commercial_card(st, cfg, tg, t, rec["src"], rec["url"], end, extra, rec["tid"])
             if text is None:
                 log("Обновление карточки: тендер больше не проходит фильтр", rec["tid"])
@@ -2798,6 +2800,16 @@ def main():
         return
     if mode == "cleanup":
         cleanup(st, cfg, tg, os.environ.get("ARG", ""))
+        save_state(st)
+        return
+    if mode == "setplace":  # вручную: arg «номер тендера = адрес объекта | откуда», затем карточка обновляется
+        arg = os.environ.get("ARG", "")
+        tid, _, rest = arg.partition("=")
+        place, _, src = rest.partition("|")
+        for key, rec in st.get("comm_sent", {}).items():
+            if rec.get("tid") == tid.strip():
+                rec["place_manual"], rec["place_src"] = place.strip(), (src.strip() or "документация (вручную)")
+        relocate(st, cfg, tg, tid.strip())
         save_state(st)
         return
     if mode == "relocate":
