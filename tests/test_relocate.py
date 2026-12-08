@@ -33,5 +33,5 @@ assert "🎯 Объект: <b>Одеська обл., с. Виноградівк
 assert kb1["inline_keyboard"][1][0]["text"] == "👍 Берём: Vitalii"
 assert st["comm_sent"]["zkR-UA-1"]["home"] is True
 t2, _ = texts[279]
-assert "место объекта не указано" in t2 and "в открытых данных его нет" in t2
+assert "🎯 Объект: <b>не указан</b>" in t2 and "в открытых данных его нет" in t2
 print("Обновление карточек — ОК")

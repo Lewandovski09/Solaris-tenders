@@ -1380,9 +1380,11 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     if place:
         lines.append(f"🎯 Объект: <b>{esc(place)}</b>")
         lines.append(f"<i>(найдено: {esc(psrc)})</i>")
+    elif "_place" in t:
+        lines.append("🎯 Объект: <b>не указан</b> — в описании" + (f" и документах ({checked})" if checked else "")
+                     + " адреса нет, уточните у заказчика")
     elif not home:
-        lines.append("ℹ️ Это адрес компании; в открытом описании"
-                     + (f" и документах ({checked})" if checked else "") + " место объекта не указано")
+        lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
     lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
     lines += extra

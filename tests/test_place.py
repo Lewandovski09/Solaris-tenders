@@ -56,6 +56,6 @@ msg = T.commercial_message(t, "E-Tender", "u", ["слово"], False, None, [], 
 assert "🎯 Объект: <b>Одеська обл., с. Фонтанка" in msg and "адрес компании" not in msg
 t2 = {"title": "Комплект резервного живлення", "procuringEntity": {"address": {"region": "м. Київ"}}, "_docs": []}
 T.locate_object(t2, cfg)
-assert "место объекта не указано" in T.commercial_message(t2, "E-Tender", "u", ["слово"], False, None, [], cfg)
+assert "🎯 Объект: <b>не указан</b>" in T.commercial_message(t2, "E-Tender", "u", ["слово"], False, None, [], cfg)
 
 print("Где объект — ОК")
