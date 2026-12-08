@@ -54,6 +54,7 @@ jobs:
           PRICE_SHEET_URL: ${{ secrets.PRICE_SHEET_URL }}
           ETENDER_LOGIN: ${{ secrets.ETENDER_LOGIN }}
           ETENDER_PASSWORD: ${{ secrets.ETENDER_PASSWORD }}
+          ETENDER_TRY_LOGIN: ${{ github.event.inputs.mode == 'where' && '1' || '' }}
         run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
 
       - name: Сохранить память бота

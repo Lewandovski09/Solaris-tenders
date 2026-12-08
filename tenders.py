@@ -1623,10 +1623,16 @@ def etender_login():
         ETENDER_AUTH["err"] = "нет секретов ETENDER_LOGIN / ETENDER_PASSWORD"
         return {}
     try:
-        r = json.loads(http("https://biz-api.e-tender.ua/api/TokenAuth/Authenticate",
-                            data={"userNameOrEmailAddress": login, "password": pw, "rememberClient": False},
-                            headers={"Abp.TenantId": os.environ.get("ETENDER_TENANT", "5")},
-                            timeout=40, retries=1).decode("utf-8"))
+        body = {"userNameOrEmailAddress": login, "password": pw, "rememberClient": False}
+        try:
+            raw = http("https://biz-api.e-tender.ua/api/TokenAuth/Authenticate", data=body,
+                       headers={"Abp.TenantId": os.environ.get("ETENDER_TENANT", "5")}, timeout=40, retries=1)
+        except urllib.error.HTTPError as e:
+            if e.code != 500:
+                raise
+            log("E-Tender: вход с арендатором — HTTP 500, пробую без него")
+            raw = http("https://biz-api.e-tender.ua/api/TokenAuth/Authenticate", data=body, timeout=40, retries=1)
+        r = json.loads(raw.decode("utf-8"))
         tok = ((r.get("result") or {}).get("accessToken")) or ""
         if not tok:
             raise RuntimeError(((r.get("error") or {}).get("message")) or "нет accessToken")
@@ -2743,7 +2749,8 @@ def main():
         if ms.get("last_uid"):
             ms["last_uid"] = min(int(ms["last_uid"]), 7)   # перечитать письмо «Столичний млин»
         (st.get("commercial") or {}).pop("last", None)
-    if mode == "where":  # где объект: arg — ссылки Zakupivli.Pro или id E-Tender через запятую (только в журнал)
+    if mode == "where":
+        CFG_LOGIN["on"] = CFG_LOGIN["on"] or os.environ.get("ETENDER_TRY_LOGIN") == "1"  # разовая проверка входа  # где объект: arg — ссылки Zakupivli.Pro или id E-Tender через запятую (только в журнал)
         for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
             try:
                 if "zakupivli.pro" in a:
