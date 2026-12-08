@@ -52,6 +52,8 @@ jobs:
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
           PRICE_SHEET_URL: ${{ secrets.PRICE_SHEET_URL }}
+          ETENDER_LOGIN: ${{ secrets.ETENDER_LOGIN }}
+          ETENDER_PASSWORD: ${{ secrets.ETENDER_PASSWORD }}
         run: python tenders.py "${{ github.event.inputs.mode || 'check' }}"
 
       - name: Сохранить память бота

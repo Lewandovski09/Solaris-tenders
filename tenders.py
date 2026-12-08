@@ -1603,6 +1603,51 @@ def _walk_cpvs(obj, out):
 
 
 ETENDER_API = "https://biz-api.e-tender.ua/api/services/app/tender/"
+ETENDER_AUTH = {"token": None, "err": ""}
+
+
+def etender_login():
+    """Вход учёткой Solaris на E-Tender (секреты ETENDER_LOGIN / ETENDER_PASSWORD) — только чтобы читать документы.
+    Возвращает заголовок Authorization или {}. Пароль и токен в журнал не пишутся."""
+    if ETENDER_AUTH["token"]:
+        return {"Authorization": "Bearer " + ETENDER_AUTH["token"]}
+    if ETENDER_AUTH["err"]:
+        return {}
+    login, pw = os.environ.get("ETENDER_LOGIN", "").strip(), os.environ.get("ETENDER_PASSWORD", "")
+    if not (login and pw):
+        ETENDER_AUTH["err"] = "нет секретов ETENDER_LOGIN / ETENDER_PASSWORD"
+        return {}
+    try:
+        r = json.loads(http("https://biz-api.e-tender.ua/api/TokenAuth/Authenticate",
+                            data={"userNameOrEmailAddress": login, "password": pw, "rememberClient": False},
+                            timeout=40, retries=1).decode("utf-8"))
+        tok = ((r.get("result") or {}).get("accessToken")) or ""
+        if not tok:
+            raise RuntimeError(((r.get("error") or {}).get("message")) or "нет accessToken")
+        ETENDER_AUTH["token"] = tok
+        return {"Authorization": "Bearer " + tok}
+    except urllib.error.HTTPError as e:
+        try:
+            msg = (json.loads(e.read().decode("utf-8", "replace")).get("error") or {}).get("message") or ""
+        except Exception:
+            msg = ""
+        ETENDER_AUTH["err"] = f"HTTP {e.code} {msg}".strip()
+    except Exception as e:
+        ETENDER_AUTH["err"] = f"{type(e).__name__}: {str(e)[:120]}"
+    log("E-Tender: вход не удался —", ETENDER_AUTH["err"])
+    return {}
+
+
+def etender_get(tid):
+    """Карточка тендера E-Tender; с учёткой Solaris, если она есть (тогда видны документы для участников)."""
+    hdr = etender_login()
+    try:
+        return (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, headers=hdr, timeout=40).decode("utf-8")).get("result")) or {}
+    except urllib.error.HTTPError as e:
+        if hdr and e.code in (401, 403):
+            ETENDER_AUTH["token"], ETENDER_AUTH["err"] = None, f"токен не принят ({e.code})"
+            return (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
+        raise
 
 
 def _walk_doc_urls(obj, out):
@@ -1680,7 +1725,7 @@ def etender_scan(st, cfg, tg):
                 seen[tid] = today
                 continue
             try:
-                d = (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
+                d = etender_get(tid)
             except Exception:
                 continue
             t = et_tender(x, d)
@@ -1842,7 +1887,7 @@ def _award_reply(st, tg, v, lines):
 
 def _etender_result(st, cfg, tg, key, v):
     tid = key[2:]
-    d = (json.loads(http(ETENDER_API + "GetTender", data={"id": tid}, timeout=40).decode("utf-8")).get("result")) or {}
+    d = etender_get(tid)
     title = esc(v.get("title"))
     wins = []
     for lot in d.get("lots") or []:
@@ -2537,7 +2582,7 @@ def relocate(st, cfg, tg, arg):
                 d = zakupivli_parse_detail(http(row["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
                 t, extra, end = zk_tender(row, d, cfg), ["🆓 Участие бесплатное"], row["end"]
             elif key.startswith("et"):
-                d = (json.loads(http(ETENDER_API + "GetTender", data={"id": key[2:]}, timeout=40).decode("utf-8")).get("result")) or {}
+                d = etender_get(key[2:])
                 x = {"title": d.get("title"), "organizationFullName": d.get("bidOrganizerTitle"),
                      "publicBudget": d.get("lotBudget") or None, "publicBudgetCurrencyCode": d.get("lotBudgetCurrencyCode")}
                 t = et_tender(x, d)
@@ -2700,7 +2745,11 @@ def main():
                     t = {"_texts": [("страница тендера", d["text"])], "_docs": d["docs"]}
                 else:
                     a = a.split("id=")[-1]
-                    d = (json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8")).get("result")) or {}
+                    d = etender_get(a)
+                    log(f"E-Tender вход: {'да' if ETENDER_AUTH['token'] else 'нет — ' + ETENDER_AUTH['err']}; "
+                        f"документов в тендере: {len(d.get('documents') or [])}, в лотах: {sum(len(l.get('documents') or []) for l in d.get('lots') or [])}")
+                    for doc in (d.get("documents") or []) + [x for l in d.get("lots") or [] for x in (l.get("documents") or [])]:
+                        log("  файл:", json.dumps({k: v for k, v in doc.items() if isinstance(v, (str, int)) and "token" not in k.lower()}, ensure_ascii=False)[:400])
                     t = {"description": d.get("description"),
                          "_texts": [("условия поставки", " ".join(str(l.get("incotermsDescription") or "") for l in d.get("lots") or []))],
                          "_docs": _walk_doc_urls([d.get("documents"), [l.get("documents") for l in d.get("lots") or []]], [])}
