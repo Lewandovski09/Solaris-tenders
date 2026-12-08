@@ -1005,7 +1005,13 @@ def match_commercial(t, cfg):
     if home:
         return True, reasons, home, uah, ""
     cat, main = tender_category(t, cfg)
-    if (cfg.get("commercial") or {}).get("main_anywhere") and main:
+    cc = cfg.get("commercial") or {}
+    if cc.get("main_anywhere") and main:
+        return True, reasons, home, uah, ""
+    # портативные/резервные зарядные станции — из любой области (кроме зарядок для электромобилей)
+    title = t.get("title") or ""
+    if cc.get("anywhere_rx") and re.search(cc["anywhere_rx"], title, re.I) and \
+            not (cc.get("anywhere_not_rx") and re.search(cc["anywhere_not_rx"], title, re.I)):
         return True, reasons, home, uah, ""
     return False, reasons, home, uah, "коммерческий, не Одесская область и не главная категория"
 
