@@ -1590,7 +1590,7 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     pe = t.get("procuringEntity") or {}
     amount, cur, _ = tender_value(t)
     lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
-              f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"]
+              ] + ([f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"] if pe.get("name") else [])
     place, psrc, checked = t.get("_place") or (None, None, 0)
     if place:
         lines.append(f"🎯 Объект: <b>{esc(place)}</b>"
@@ -1662,7 +1662,8 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     mid = tg.send(text, vote_keyboard({}, url, "c" + key[:16]))
     if mid is None and not tg.dry:
         return None  # повторим в следующий раз
-    st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 120), "at": now_ts(),
+    st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 300), "at": now_ts(),
+                                          "company": short(((t.get("procuringEntity") or {}).get("name")), 150),
                                           "mid": mid, "cat": tender_category(t, cfg)[0], "home": home,
                                           "url": url, "src": src, "end": deadline.isoformat() if deadline else None}
     return True
@@ -3018,9 +3019,9 @@ def relocate(st, cfg, tg, arg):
                     row = next((r for r in rows if r["id"] == rec["tid"]), None)
                     if row or not rows:
                         break
-                if not row:
-                    log("Обновление карточки: не нашёл в списке Zakupivli.Pro", rec["tid"])
-                    continue
+                if not row:  # старая карточка ушла далеко вниз списка — берём по ссылке, остальное из памяти
+                    row = {"id": rec["tid"], "title": rec.get("title") or "", "company": rec.get("company") or "",
+                           "amount": None, "url": rec["url"], "end": parse_dt(rec.get("end"))}
                 d = zakupivli_parse_detail(http(row["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
                 t, extra, end = zk_tender(row, d, cfg), ["🆓 Участие бесплатное"], row["end"]
             elif key.startswith("et"):
