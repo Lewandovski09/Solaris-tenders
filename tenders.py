@@ -454,6 +454,28 @@ def short(s, n):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def short_address(a, brief=False):
+    """Адрес заказчика без «Україна», индекса и лишних слов; brief — только населённый пункт и область."""
+    parts = []
+    for p in re.split(r"\s*,\s*", str(a or "")):
+        p = p.strip()
+        if not p or re.fullmatch(r"(?i)україна|ukraine|\d{5}", p):
+            continue
+        p = re.sub(r"(?i)^місто\s+", "м. ", p)
+        p = re.sub(r"(?i)^село\s+", "с. ", p)
+        if re.fullmatch(r"[А-ЯІЇЄҐ][\w'’-]+(?:ська|цька|зька)", p):
+            p += " обл."
+        street = re.search(r"(?i)\b(вул|вулиця|просп|проспект|пров|провулок|бульв|бульвар|пл|площа|буд|будинок|кв|квартира|оф|офіс)\b|\d", p)
+        if street:
+            if brief:
+                continue
+            p = et_street(p)
+            p = re.sub(r"(?i)\s+кв(?:\.|артира)?\s*\S+$", "", p)
+        if p not in parts:
+            parts.append(p)
+    return ", ".join(parts)
+
+
 def region_label(t):
     addr = ((t.get("procuringEntity") or {}).get("address") or {})
     reg = addr.get("region") or ""
@@ -1247,7 +1269,9 @@ def _sentence_end(text, start=0):
 
 
 def _place_cut(text):
-    return re.sub(r"\s+", " ", text[:_sentence_end(text)]).strip(" .;:,–-")
+    frag = re.sub(r"\s+", " ", text[:_sentence_end(text)])
+    frag = re.split(r"\s+[-–—|]\s+(?:R-?)?UA-\d{4}-\d\d-\d\d-|\s+[-–—|]\s+Zakupivli|\s+[-–—|]\s+E-?Tender", frag, flags=re.I)[0]
+    return re.sub(r"[«»\"“”„]", "", frag).strip(" .;:,–-")
 
 
 def _sentences(text):
@@ -1374,13 +1398,13 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     amount, cur, _ = tender_value(t)
     lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
               f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"]
-    reg = region_label(t)
-    if reg:
-        lines.append(f"📍 Адрес заказчика: {esc(short(reg, 150))}")
     place, psrc, checked = t.get("_place") or (None, None, 0)
+    reg = short_address(region_label(t), brief=bool(place))
+    if reg:
+        lines.append(f"📍 {'Заказчик из' if place else 'Адрес заказчика'}: {esc(short(reg, 150))}")
     if place:
-        lines.append(f"🎯 Объект: <b>{esc(place)}</b>")
-        lines.append(f"<i>(найдено: {esc(psrc)})</i>")
+        lines.append(f"🎯 Объект: <b>{esc(place)}</b>"
+                     + (f" <i>(из файла {esc(psrc.split('«', 1)[-1].rstrip('»'))})</i>" if (psrc or "").startswith("документ") else ""))
     elif "_place" in t:
         lines.append("🎯 Объект: <b>не указан</b> — в описании" + (f" и документах ({checked})" if checked else "")
                      + " адреса нет, уточните у заказчика")
@@ -2609,11 +2633,7 @@ def relocate(st, cfg, tg, arg):
             if text is None:
                 log("Обновление карточки: тендер больше не проходит фильтр", rec["tid"])
                 continue
-            pl, _, checked = t.get("_place") or (None, None, 0)
-            text += (f"\n\n🔄 <i>Карточка обновлена {datetime.now(KYIV):%d.%m %H:%M}: "
-                     + ("место объекта найдено" if pl else
-                        f"место объекта проверено — в открытых данных{f' и документах ({checked})' if checked else ''} его нет")
-                     + "</i>")
+            text += f"\n\n<i>🔄 обновлено {datetime.now(KYIV):%d.%m %H:%M}</i>"
             r = tg.call("editMessageText", {"chat_id": tg.chat, "message_id": rec["mid"], "text": text[:4090],
                                             "parse_mode": "HTML", "disable_web_page_preview": True,
                                             "reply_markup": {"inline_keyboard": vote_keyboard(rec, rec["url"], "c" + key[:16])}})
