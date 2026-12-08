@@ -1206,6 +1206,70 @@ def _cheapest_combo(rows, need, size_of, max_n=20):
     return best
 
 
+def _panels(text):
+    """Панели из текста: (кол-во шт, мощность одной Вт, всего кВт) — что найдётся."""
+    low = text or ""
+    n = None
+    m = re.search(r"(?i)(\d{1,4})\s*(?:шт\.?|штук|од\.)?\s*(?:сонячн\w+\s+|фотоелектричн\w+\s+)?(?:панел|модул)", low) or \
+        re.search(r"(?i)(?:панел|модул)\w*[^.\n]{0,80}?(\d{1,4})\s*(?:шт|штук|од\.)", low)
+    if m:
+        n = int(m.group(1))
+    w = re.search(r"(?i)(?:панел|модул)\w*[^.\n]{0,80}?(\d{3})\s*(?:Вт|W|Wp)\b", low) or \
+        re.search(r"(?i)(\d{3})\s*(?:Вт|W|Wp)\b[^.\n]{0,40}?(?:панел|модул)", low)
+    w = int(w.group(1)) if w else None
+    tot = re.search(r"(?i)(\d+(?:[.,]\d+)?)\s*(?:кВт|kWp|кВтп)\s*(?:сонячн\w+\s+|фотоелектричн\w+\s+)?(?:панел|модул|генерац)", low)
+    tot = float(tot.group(1).replace(",", ".")) if tot else (round(n * w / 1000, 1) if n and w else None)
+    return n, w, tot
+
+
+def work_volume(t, cfg, text=None):
+    """Объём работ: инвертор кВт, панели, АКБ кВт·ч — из названия, описания, позиций и файлов. Значения «≈» — расчётные."""
+    txt = text if text is not None else " \n".join(
+        [t.get("title") or "", re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))]
+        + [f"{n} {q} шт" for n, q in (t.get("_positions") or [])] + [x[1] for x in (t.get("_texts") or [])])
+    kw, kwh, pans = _inv_kw(t.get("title") or "") or _inv_kw(txt), _kwh(txt), _panels(txt)
+    if text is None and not (kw or kwh or pans[0] or pans[2]) and t.get("_docs"):
+        cache = t.setdefault("_doc_cache", {})
+        for url in t["_docs"][:5]:
+            if url not in cache:
+                try:
+                    data, name = fetch_doc(url)
+                    cache[url] = doc_text(data, name)
+                except Exception:
+                    cache[url] = ""
+            d = cache[url]
+            kw, kwh, p2 = kw or _inv_kw(d), kwh or _kwh(d), _panels(d)
+            pans = tuple(a or b for a, b in zip(pans, p2))
+            if kw or kwh or pans[0] or pans[2]:
+                break
+    low = no_gen_inverter(txt.lower())
+    solar = bool(re.search(r"сес\b|сэс|сонячн|солнечн|фотоелектр|панел|pv\b|solar", low))
+    n, w, ptot = pans
+    est = False
+    if solar and not ptot and not n and kw:
+        ptot, est = round(kw * (cfg.get("estimate") or {}).get("dc_ac_ratio", 1.1), 1), True
+        w = w or 590
+        n = int(-(-ptot * 1000 // w))
+    return {"kw": kw, "kwh": kwh, "pan_n": n, "pan_w": w, "pan_kw": ptot, "pan_est": est, "solar": solar}
+
+
+def volume_line(v):
+    parts = []
+    parts.append(f"инвертор {v['kw']:g} кВт" if v["kw"] else "инвертор —")
+    if v["solar"] or v["pan_n"] or v["pan_kw"]:
+        if v["pan_kw"] or v["pan_n"]:
+            p = (f"{'≈' if v['pan_est'] else ''}{v['pan_kw']:g} кВт" if v["pan_kw"] else "")
+            if v["pan_n"]:
+                p += (" " if p else "") + f"({'~' if v['pan_est'] else ''}{v['pan_n']} шт" + (f" по {v['pan_w']} Вт" if v["pan_w"] else "") + ")"
+            parts.append("панели " + p)
+        else:
+            parts.append("панели —")
+    parts.append(f"АКБ {v['kwh']:g} кВт·ч" if v["kwh"] else "АКБ —")
+    if not (v["kw"] or v["kwh"] or v["pan_n"] or v["pan_kw"]):
+        return "🔧 Объём: <b>не указан</b> в открытых данных — ответьте на карточку файлом документации"
+    return "🔧 Объём: <b>" + esc(" · ".join(parts)) + "</b>"
+
+
 def estimate(t, cfg, text=None):
     """Примерная стоимость: оборудование по прайсу Viber (позиции или подбор по кВт/кВт·ч) + материалы % + монтаж.
     None — посчитать не из чего. Это оценка для решения «браться или нет», не смета."""
@@ -1569,6 +1633,10 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
             extra = list(extra) + [""] + calc_lines(c, cfg)
     if not ok:
         return None, home
+    try:
+        extra = [volume_line(work_volume(t, cfg))] + list(extra)
+    except Exception:
+        log("Объём:", traceback.format_exc())
     if work_kind(t, cfg) != "supply" and (cfg.get("pricing") or {}).get("enabled"):
         try:
             e = estimate(t, cfg)
@@ -2833,6 +2901,11 @@ def handle_doc_reply(st, cfg, tg, msg):
                 "Старые .doc/.xls пересохраните в новом формате.", reply_to=msg.get("message_id"))
         return True
     place, parts = doc_digest(text, name)
+    try:
+        parts.insert(1 if place else 0, volume_line(work_volume({"title": rec.get("title") or ""}, cfg,
+                                                                   text=(rec.get("title") or "") + "\n" + text)))
+    except Exception:
+        pass
     try:
         e = estimate({"title": rec.get("title") or ""}, cfg, text=(rec.get("title") or "") + "\n" + text)
     except Exception:
