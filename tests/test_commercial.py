@@ -24,7 +24,7 @@ st_page = {"Tenders": [
 li = '''<li class="zkb-list__row qa_purchase_list"> <div class="zkb-list__id-line"><p> ID: <span class="h-select-all"> {id} </span></p></div>
 <h3><a class="zkb-list__heading qa_title_link" href="https://zakupivli.pro/commercial/tenders/{lid}" data-x="1"> <span class="js-show-split-text"> {title} </span> </a></h3>
 <button type="button" class="zkb-company-bubble h-button-reset js-bubble__toggle" aria-label="{company}">x</button>
-<div class="zkb-list__date-item"><span class="h-color-grey">Прийом пропозицій</span> <div> 30 лист. 20:51 – 8 груд. 11:00 </div></div>
+<div class="zkb-list__date-item"><span class="h-color-grey">Прийом пропозицій</span> <div> 30 лист. 20:51 – 31 груд. 11:00 </div></div>
 <p class="zkb-list__price-value"> {price} </p></li>'''
 zk_list = "".join([
     li.format(id="R-UA-2026-11-30-1000201-k", lid="r-ua-2026-11-30-1000201-k", title="Встановлення гібридної сонячної електростанції 30 кВт", company="ТОВ Агро", price="2 450 000,00 грн"),
@@ -90,6 +90,7 @@ T.commercial_scan(st, cfg, T.TG())
 titles = [t.split("\n")[4] for t, _ in sent]
 for t, b in sent:
     print("---\n" + __import__("re").sub(r"<[^>]+>", "", t)); print([x["text"] for row in b for x in row])
+print("TITLES", titles)
 assert len(sent) == 8, titles   # с 03.12 поставка тоже приходит, с пометкой
 assert sum("Поставка</b> (без монтажа)" in t for t, _ in sent) == 2 and not any("Щітка" in t for t, _ in sent)
 assert any("UNDP" in t and "hospitals in Odesa" in t and "Одеська" in t for t, _ in sent)

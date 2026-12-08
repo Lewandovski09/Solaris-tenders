@@ -318,6 +318,9 @@ def tender_regions(t):
 
 def is_home(t, cfg):
     words = cfg["home_region_words"]
+    place = (t.get("_place") or (None,))[0]
+    if place and any(w in place.lower() for w in words):
+        return True  # объект в Одесской области по описанию/документации
     return any(any(w in r.lower() for w in words) for r in tender_regions(t))
 
 
@@ -1203,6 +1206,147 @@ def calc_lines(c, cfg):
 
 
 
+# ---------------------------------------------------------------- где объект (по описанию и документации)
+
+_ABBR = r"(?:м|с|смт|сел|обл|р-н|р|вул|буд|бул|просп|пров|пл|кв|оф|корп|б|т|ім|св|ст|н\.п|прим|д)"
+PLACE_KEY = re.compile(
+    r"(?:місц[еяі]\s+(?:поставки(?:\s+товар\w*)?|доставки|виконання(?:\s+(?:робіт|послуг))?|надання\s+послуг|встановлення|монтажу|розташування(?:\s+об['’ʼ]?єкт\w*)?)"
+    r"|адрес[аиіу]\s+(?:об['’ʼ]?єкт\w*|поставки|доставки|виконання\w*|місця\s+\w+)"
+    r"|(?:об['’ʼ]?єкт\w*|обладнання|товар\w*)\s+(?:за\s+адресою|розташован\w*\s+(?:за\s+адресою|у|в))"
+    r"|за\s+адресою"
+    r"|place\s+of\s+(?:delivery|performance|installation)|delivery\s+(?:address|location|place)|site\s+(?:location|address)|project\s+location)"
+    r"\s*[:\-–—]?\s*", re.I)
+PLACE_GEO = re.compile(r"(?:\b(?:м|с|смт|сел)\.\s?|\b(?:місто|село|селище|смт)\s+)[А-ЯІЇЄҐ][\w'’ʼ-]+"
+                       r"|[А-ЯІЇЄҐ]\w+(?:ська|цька|зька)\s+(?:обл\.?|область|громад\w*)"
+                       r"|\b(?:Kyiv|Odesa|Odessa|Kharkiv|Mykolaiv|Kherson|Dnipro|Lviv|Zaporizhzhia|Chernihiv|Sumy|Poltava)\b", re.I)
+
+
+def _sentence_end(text, start=0):
+    """Индекс конца предложения от start: «;», перевод строки, или точка/!/? перед пробелом и заглавной буквой,
+    если точка не после сокращения (м., с., обл., вул.) — 30.12 и «м. Київ» предложение не обрывают."""
+    for m in re.finditer(r"[.;!?\n]", text[start:]):
+        i = start + m.start()
+        ch = text[i]
+        if ch in ";\n":
+            return i
+        nxt = text[i + 1:i + 3]
+        if nxt and not re.match(r"\s+[А-ЯІЇЄҐA-Z«\"(]|\s*$", nxt + " " if len(nxt) < 2 else nxt):
+            continue
+        before = re.search(r"([\w'-]+)$", text[start:i])
+        if ch == "." and before and re.fullmatch(_ABBR, before.group(1), re.I):
+            continue
+        return i
+    return len(text)
+
+
+def _place_cut(text):
+    return re.sub(r"\s+", " ", text[:_sentence_end(text)]).strip(" .;:,–-")
+
+
+def _sentences(text):
+    i = 0
+    while i < len(text):
+        j = _sentence_end(text, i)
+        yield text[i:j]
+        i = j + 1
+
+
+def find_place(texts):
+    """texts: [(откуда, текст)]. Возвращает (фрагмент, откуда) или (None, None).
+    Сначала явные «місце поставки / за адресою / адреса об'єкта», потом предложение с населённым пунктом и областью."""
+    for src, txt in texts:
+        txt = re.sub(r"[ \t\xa0]+", " ", txt or "")
+        for m in PLACE_KEY.finditer(txt):
+            frag = _place_cut(txt[m.end():m.end() + 260])
+            if len(frag) >= 4 and (PLACE_GEO.search(frag) or re.search(r"\b(?:вул|просп|пров)\.|\bвулиц", frag, re.I)):
+                return short(frag, 160), src
+    for src, txt in texts:
+        txt = re.sub(r"[ \t\xa0]+", " ", txt or "")
+        for sent in _sentences(txt):
+            if re.search(r"[А-ЯІЇЄҐ]\w+(?:ська|цька|зька)\s+(?:обл\.?|область)", sent) and \
+                    re.search(r"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ]|\b(?:місто|село|селище)\s+[А-ЯІЇЄҐ]", sent) and \
+                    re.search(r"(?i)об['’ʼ]?єкт|для\b|встановлен|монтаж|поставк|доставк|забезпеч|розташ|громад", sent):
+                return short(sent.strip(), 160), src
+    return None, None
+
+
+def _xml_text(z, names):
+    out = []
+    for n in names:
+        try:
+            x = z.read(n).decode("utf-8", "replace")
+        except KeyError:
+            continue
+        x = re.sub(r"</w:p>|</a:p>|<w:br/>|</row>|</si>", "\n", x)
+        out.append(html.unescape(re.sub(r"<[^>]+>", " ", x)))
+    return "\n".join(out)
+
+
+def doc_text(data, name=""):
+    """Текст из PDF / DOCX / XLSX (без лишних зависимостей; для PDF — pypdf, если установлен)."""
+    import io, zipfile
+    low = (name or "").lower()
+    try:
+        if data[:4] == b"PK\x03\x04":
+            z = zipfile.ZipFile(io.BytesIO(data))
+            names = z.namelist()
+            if "word/document.xml" in names:
+                return _xml_text(z, ["word/document.xml"] + [n for n in names if re.match(r"word/(header|footer)\d*\.xml", n)])
+            if "xl/sharedStrings.xml" in names or any(n.startswith("xl/worksheets/") for n in names):
+                return _xml_text(z, ["xl/sharedStrings.xml"] + [n for n in names if n.startswith("xl/worksheets/sheet")][:5])
+            return ""
+        if data[:5] == b"%PDF-" or low.endswith(".pdf"):
+            try:
+                from pypdf import PdfReader
+            except ImportError:
+                return ""
+            r = PdfReader(io.BytesIO(data))
+            return "\n".join((pg.extract_text() or "") for pg in r.pages[:25])
+        if low.endswith((".txt", ".csv", ".html", ".htm")):
+            return re.sub(r"<[^>]+>", " ", data.decode("utf-8", "replace"))
+    except Exception as e:
+        log("документ не прочитался:", short(name, 60), type(e).__name__)
+    return ""
+
+
+def fetch_doc(url, max_mb=15):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        cd = r.headers.get("Content-Disposition") or ""
+        data = r.read(max_mb * 1024 * 1024 + 1)
+    if len(data) > max_mb * 1024 * 1024:
+        return b"", ""
+    m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd)
+    name = urllib.parse.unquote(m.group(1)) if m else url.rsplit("/", 1)[-1]
+    return data, name
+
+
+def locate_object(t, cfg, max_docs=5):
+    """Ищет место объекта: описание и поля поставки, потом файлы документации. Запоминает в t["_place"]."""
+    if "_place" in t:
+        return t["_place"]
+    texts = list(t.get("_texts") or [])
+    if t.get("description"):
+        texts.insert(0, ("описание", re.sub(r"<[^>]+>", " ", html.unescape(str(t["description"])))))
+    place, src = find_place(texts)
+    checked = 0
+    if not place:
+        for url in (t.get("_docs") or [])[:max_docs]:
+            try:
+                data, name = fetch_doc(url)
+            except Exception as e:
+                log("документ не скачался:", short(url, 80), type(e).__name__)
+                continue
+            txt = doc_text(data, name)
+            checked += 1
+            if txt:
+                place, src = find_place([("документ «" + short(name, 60) + "»", txt)])
+                if place:
+                    break
+    t["_place"] = (place, src, checked)
+    return t["_place"]
+
+
 def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     cat, main = tender_category(t, cfg)
     where = "Одесская область" if home else "другая область"
@@ -1222,8 +1366,13 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     reg = region_label(t)
     if reg:
         lines.append(f"📍 {esc(short(reg, 150))}")
-    if not home:
-        lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
+    place, psrc, checked = t.get("_place") or (None, None, 0)
+    if place:
+        lines.append(f"🎯 Объект: <b>{esc(place)}</b>")
+        lines.append(f"<i>(найдено: {esc(psrc)})</i>")
+    elif not home:
+        lines.append("ℹ️ Это адрес компании; в открытом описании"
+                     + (f" и документах ({checked})" if checked else "") + " место объекта не указано")
     lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
     lines += extra
@@ -1235,6 +1384,15 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     if key in st.get("comm_sent", {}):
         return False  # уже присылали
     ok, reasons, home, uah, why = match_commercial(t, cfg)
+    if (ok or why == "коммерческий, не Одесская область и не главная категория") and (cfg.get("commercial") or {}).get("locate", True):
+        # где объект: по описанию и документации; объект в Одесской области — тендер считается одесским
+        try:
+            place = locate_object(t, cfg)[0]
+        except Exception as e:
+            log("поиск места объекта:", type(e).__name__, e)
+            place = None
+        if place and not home and is_home(t, cfg):
+            ok, reasons, home, uah, why = match_commercial(t, cfg)
     if ok and (cfg.get("pricing") or {}).get("enabled") and work_kind(t, cfg) == "supply":
         c = supply_calc(t, cfg)
         if c is None and PRICES["err"] and "PRICE_SHEET_URL" not in PRICES["err"]:
@@ -1351,7 +1509,9 @@ def zakupivli_parse_detail(html_text):
                 cpvs.append(m.group(1))
         elif l == "Місце доставки:":
             places.append(nxt)
-    return {"address": addr, "cpvs": cpvs, "places": places, "positions": positions}
+    docs = sorted(set(re.findall(r'href="(https://my\.zakupivli\.pro/api/files/[^"]+)"', html_text)))
+    return {"address": addr, "cpvs": cpvs, "places": places, "positions": positions,
+            "text": "\n".join(lines), "docs": docs}
 
 
 def zakupivli_scan(st, cfg, tg):
@@ -1385,7 +1545,8 @@ def zakupivli_scan(st, cfg, tg):
                  "items": [{"description": r["title"], "classification": {"id": c},
                             "deliveryAddress": {"region": p}} for c, p in
                            zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))],
-                 "_positions": d.get("positions") or []}
+                 "_positions": d.get("positions") or [],
+                 "_texts": [("страница тендера", d.get("text") or "")], "_docs": d.get("docs") or []}
             if any(w in region.lower() for w in cfg["home_region_words"]):
                 t["procuringEntity"]["address"]["region"] = short(region, 150)
             res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
@@ -1416,6 +1577,20 @@ def _walk_cpvs(obj, out):
 
 
 ETENDER_API = "https://biz-api.e-tender.ua/api/services/app/tender/"
+
+
+def _walk_doc_urls(obj, out):
+    """Ссылки на файлы в документах E-Tender (если площадка их открыла)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and v.startswith("http") and re.search(r"(?i)url|link|path|file", k):
+                out.append(v)
+            else:
+                _walk_doc_urls(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_doc_urls(v, out)
+    return out
 
 
 def etender_scan(st, cfg, tg):
@@ -1461,6 +1636,9 @@ def etender_scan(st, cfg, tg):
                  "_positions": [((i.get("description") or i.get("title") or "").strip(), _num(i.get("quantity")) or 1)
                                 for lot in d.get("lots") or [] for i in lot.get("items") or []
                                 if (i.get("description") or i.get("title"))]}
+            t["_texts"] = [("условия поставки", " ".join(filter(None, [str(lot.get("incotermsDescription") or "")
+                                                                       for lot in d.get("lots") or []])))]
+            t["_docs"] = _walk_doc_urls([d.get("documents"), [lot.get("documents") for lot in d.get("lots") or []]], [])
             url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
             res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
                                   ["🆓 Участие бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
@@ -2416,26 +2594,22 @@ def main():
         if ms.get("last_uid"):
             ms["last_uid"] = min(int(ms["last_uid"]), 7)   # перечитать письмо «Столичний млин»
         (st.get("commercial") or {}).pop("last", None)
-    if mode == "probe":  # временная диагностика: что отдают площадки по тендеру (только в журнал)
+    if mode == "where":  # где объект: arg — ссылки Zakupivli.Pro или id E-Tender через запятую (только в журнал)
         for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
             try:
-                if a.startswith("http"):
-                    req = urllib.request.Request(a, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=60) as r:
-                        body = r.read()
-                        print("FILE", a, r.status, r.headers.get("Content-Type"), r.headers.get("Content-Disposition"), len(body), body[:8])
+                if "zakupivli.pro" in a:
+                    d = zakupivli_parse_detail(http(a, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+                    t = {"_texts": [("страница тендера", d["text"])], "_docs": d["docs"]}
                 else:
-                    r = (json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8")).get("result")) or {}
-                    print("DESC", re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(r.get("description") or "")))[:3000])
-                    print("TDOCS", json.dumps(r.get("documents"), ensure_ascii=False)[:2000])
-                    print("TERMS", json.dumps(r.get("termsOfDeliveries"), ensure_ascii=False)[:1000])
-                    for lot in r.get("lots") or []:
-                        print("LDOCS", json.dumps(lot.get("documents"), ensure_ascii=False)[:3000])
-                        print("INCOT", lot.get("incoterms"), lot.get("incotermsDescription"), lot.get("desireTermOfDelivery"))
-                        for it in (lot.get("items") or [])[:3]:
-                            print("ITEM", json.dumps({k: v for k, v in it.items() if v not in (None, "", [], {}, False)}, ensure_ascii=False)[:1500])
+                    a = a.split("id=")[-1]
+                    d = (json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8")).get("result")) or {}
+                    t = {"description": d.get("description"),
+                         "_texts": [("условия поставки", " ".join(str(l.get("incotermsDescription") or "") for l in d.get("lots") or []))],
+                         "_docs": _walk_doc_urls([d.get("documents"), [l.get("documents") for l in d.get("lots") or []]], [])}
+                place, src, checked = locate_object(t, cfg)
+                log(f"ГДЕ {a}: {place or '—'} | {src or ''} | документов {len(t.get('_docs') or [])}, прочитано {checked}, home={is_home(t, cfg)}")
             except Exception as e:
-                print("ERR", a, e)
+                log("ГДЕ", a, "ошибка:", type(e).__name__, e)
         return
     if mode == "help":
         tg.send(HELP)
