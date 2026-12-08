@@ -1181,6 +1181,111 @@ def _positions(t):
     return [(title, int(m.group(1)) if m else 1)]
 
 
+def _inv_kw(text):
+    """Мощность инвертора/станции: «10 кВт», «SUN-10K», «6000 Вт» рядом со словом инвертор."""
+    k = _kw(text or "")
+    if k:
+        return k
+    m = re.search(r"(?i)(?:інвертор|инвертор|потужн)[^.\n]{0,80}?\b(\d{4,5})\s*(?:Вт|W)\b", text or "")
+    return int(m.group(1)) / 1000 if m else None
+
+
+def _cheapest_combo(rows, need, size_of, max_n=20):
+    """Самый дешёвый набор одинаковых позиций, покрывающий need (кВт или кВт·ч)."""
+    best = None
+    for r in rows:
+        sz = size_of(r)
+        if not sz:
+            continue
+        n = max(1, -(-need // sz))
+        if n > max_n:
+            continue
+        cost = n * r["price"]
+        if best is None or cost < best[0]:
+            best = (cost, int(n), r)
+    return best
+
+
+def estimate(t, cfg, text=None):
+    """Примерная стоимость: оборудование по прайсу Viber (позиции или подбор по кВт/кВт·ч) + материалы % + монтаж.
+    None — посчитать не из чего. Это оценка для решения «браться или нет», не смета."""
+    ec = cfg.get("estimate") or {}
+    if not ec.get("enabled", True):
+        return None
+    rows = load_prices(cfg)
+    if not rows:
+        return None
+    txt = text if text is not None else " \n".join(
+        [t.get("title") or "", re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))] + [n for n, _ in (t.get("_positions") or [])])
+    low = no_gen_inverter(txt.lower())
+    items, eq = [], 0.0
+    have = {"inv": 0.0, "bat": 0.0, "pan": 0.0}
+    if text is None:  # позиции тендера — по прайсу, как для поставки
+        for name, qty in t.get("_positions") or []:
+            r, how = price_match(name, rows)
+            if r:
+                qty = qty or 1
+                eq += r["price"] * qty
+                items.append(f"{qty:g}×{r['name']}")
+                g = r["group"].lower()
+                kind = "inv" if "инвертор" in g else "bat" if "аккумулятор" in g else "pan" if "панел" in g else ""
+                if kind:
+                    have[kind] += qty
+    kw = _inv_kw(t.get("title") or "") or _inv_kw(txt)
+    kwh = _kwh(txt)
+    solar = bool(re.search(r"сес\b|сэс|сонячн|солнечн|фотоелектр|фотоэлектр|панел|pv\b|solar", low))
+    three = bool(kw and kw > 12) or bool(re.search(r"3\s*-?\s*ф|трифаз|трёхфаз|three.phase", low))
+    if kw and not have["inv"]:
+        inv = [r for r in rows if "инвертор" in r["group"].lower() and ("3 фаз" in r["group"].lower()) == three
+               and "off-grid" not in r["group"].lower()]
+        b = _cheapest_combo(inv, kw, lambda r: _kw(r["spec"] + " " + r["name"]))
+        if b:
+            eq += b[0]
+            items.append(f"{b[1]}×{b[2]['name']}")
+    if kwh and not have["bat"]:
+        bat = [r for r in rows if "аккумулятор" in r["group"].lower()]
+        b = _cheapest_combo(bat, kwh, lambda r: _kwh(r["spec"]))
+        if b:
+            eq += b[0]
+            items.append(f"{b[1]}×{b[2]['name']}")
+    if solar and kw and not have["pan"]:
+        pans = []
+        for r in rows:
+            w = re.search(r"(\d{3})\s*Вт", r["spec"])
+            if "панел" in r["group"].lower() and w:
+                pans.append((r["price"] / int(w.group(1)), int(w.group(1)), r))
+        if pans:
+            _, w, r = min(pans, key=lambda x: x[0])
+            n = int(-(-kw * 1000 * ec.get("dc_ac_ratio", 1.1) // w))
+            eq += n * r["price"]
+            items.append(f"{n}×{r['name']}")
+    if not eq:
+        return None
+    bos = eq * ec.get("bos_pct", 15) / 100
+    work_kw = kw or 0
+    install = max(ec.get("install_min_usd", 400), work_kw * ec.get("install_usd_per_kw", 100))
+    total = eq + bos + install
+    return {"total": total, "eq": eq, "bos": bos, "install": install, "items": items, "kw": kw, "kwh": kwh}
+
+
+def estimate_lines(e, t=None, cfg=None):
+    usd = RATES.get("USD") or 42
+    line = f"💵 Оценка: <b>≈ {e['total']:,.0f} $</b> (≈ {e['total'] * usd:,.0f} грн)".replace(",", " ")
+    sub = (f"<i>оборудование {e['eq']:,.0f} $ по прайсу Viber + материалы {e['bos']:,.0f} $ + монтаж {e['install']:,.0f} $"
+           ).replace(",", " ")
+    if e.get("items"):
+        sub += ": " + esc(", ".join(e["items"][:4]))
+    sub += "</i>"
+    out = [line, sub]
+    if t is not None:
+        amount, cur, _ = tender_value(t)
+        if amount:
+            b = to_uah(amount, cur) / usd
+            pct = b / e["total"] * 100 if e["total"] else 0
+            out.append(f"{'✅' if pct >= 100 else '⚠️'} Бюджет ≈ {b:,.0f} $ — {pct:.0f}% от оценки".replace(",", " "))
+    return out
+
+
 def supply_calc(t, cfg):
     """Закупка по прайсу + доставка %, минимальная цена для маржи и прибыли. None — посчитать нельзя."""
     pc = cfg.get("pricing") or {}
@@ -1447,6 +1552,17 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
             extra = list(extra) + [""] + calc_lines(c, cfg)
     if not ok:
         return None, home
+    if work_kind(t, cfg) != "supply" and (cfg.get("pricing") or {}).get("enabled"):
+        try:
+            e = estimate(t, cfg)
+        except Exception:
+            log("Оценка:", traceback.format_exc())
+            e = None
+        if e:
+            extra = list(extra) + estimate_lines(e, t, cfg)
+            log(f"Оценка: {short(t.get('title'), 60)} → ≈{e['total']:.0f} $ (обор. {e['eq']:.0f}, кВт {e['kw']}, кВт·ч {e['kwh']})")
+        else:
+            log(f"Оценка: {short(t.get('title'), 60)} → нет данных (мощность не указана или нет в прайсе)")
     return commercial_message(t, src, url, reasons, home, deadline, extra + [f"🆔 {esc(ident)}"], cfg), home
 
 
@@ -2700,6 +2816,12 @@ def handle_doc_reply(st, cfg, tg, msg):
                 "Старые .doc/.xls пересохраните в новом формате.", reply_to=msg.get("message_id"))
         return True
     place, parts = doc_digest(text, name)
+    try:
+        e = estimate({"title": rec.get("title") or ""}, cfg, text=(rec.get("title") or "") + "\n" + text)
+    except Exception:
+        e = None
+    if e:
+        parts.append("\n<b>💵 Примерная стоимость</b>\n" + "\n".join(estimate_lines(e)))
     edited = False
     if place:
         rec["place_manual"], rec["place_src"] = place, f"документ «{short(name, 60)}»"

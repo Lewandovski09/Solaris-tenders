@@ -1,0 +1,51 @@
+"""Примерная стоимость монтажного тендера: оборудование по прайсу Viber + материалы + монтаж. Цены выдуманные."""
+import os, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["STATE_DIR"] = tempfile.mkdtemp()
+os.environ.pop("TELEGRAM_TOKEN", None)
+os.environ["PRICE_SHEET_URL"] = "https://docs.google.com/spreadsheets/d/TEST/edit#gid=1"
+import tenders as T
+
+CSV = """Товар,Характеристики,03.12,"Последняя цена, $",Наличие
+"Инверторы Deye гибридные, 1 фаза (LV, 48 В)",,,,
+SUN-6K-SG06LP1-EU,6 кВт,850,850,Есть
+SUN-8K-SG05LP1-EU,8 кВт,1 200,1 200,Есть
+"Инверторы Deye гибридные, 3 фазы (LV)",,,,
+SUN-12K-SG05LP3-EU,12 кВт,1 650,1 650,Есть
+"Аккумуляторы Deye низковольтные (51,2 В, LiFePO4)",,,,
+Deye SE-F5-PRO-C,"5,12 кВт·ч",800,800,Есть
+Deye SE-F16-C,16 кВт·ч,1 800,1 800,Есть
+Солнечные панели (цена за шт.),,,,
+Jinko 72HL4-BDV,"590 Вт, двусторонняя",100,100,Есть
+Longi Hi-MO 7,620 Вт,110,110,Есть
+"""
+T.http = lambda url, **kw: CSV.encode()
+T.RATES["USD"] = 42.0
+cfg = T.load_config()
+cfg["estimate"] = {"enabled": True, "bos_pct": 15, "install_usd_per_kw": 100, "install_min_usd": 400, "dc_ac_ratio": 1.1}
+assert len(T.load_prices(cfg)) == 7
+
+# 1. СЭС 30 кВт: 3 × 12 кВт (3 фазы) + панели 30×1.1 кВт / 590 Вт = 56 шт + 15% + монтаж 30×100
+e = T.estimate({"title": "Монтаж сонячної електростанції 30 кВт на даху школи", "description": ""}, cfg)
+assert e["eq"] == 3 * 1650 + 56 * 100, e
+assert round(e["bos"]) == round(e["eq"] * 0.15) and e["install"] == 3000
+assert 14000 < e["total"] < 16000, e["total"]
+
+# 2. гибридный комплект: инвертор 6 кВт + АКБ 10 кВт·год → 6 кВт 1 фаза + 2×5,12 (дешевле 16 кВт·ч)
+e = T.estimate({"title": "Встановлення резервного живлення: інвертор 6 кВт + АКБ 10 кВт·год", "description": ""}, cfg)
+assert e["eq"] == 850 + 2 * 800 and e["install"] == 600, e
+
+# 3. документ «Позитивні жінки»: «інвертор … 6000 Вт», АКБ 48 В × 280 Аh — оценка без мощности в кВт
+doc = "Комплект резервного живлення гібридний інвертор LUXPOWER SNA6000 WPV, 48 В, 6000 Вт (або аналог) + Акумулятори 51,2V/280AH"
+e = T.estimate({"title": ""}, cfg, text=doc)
+assert e and e["kw"] == 6 and e["kwh"] and 13 <= e["kwh"] <= 15, e
+
+# 4. в карточке: оценка и сравнение с бюджетом
+t = {"title": "Монтаж СЕС 30 кВт", "description": "", "value": {"amount": 420000, "currency": "UAH"}}
+lines = T.estimate_lines(T.estimate(t, cfg), t, cfg)
+assert lines[0].startswith("💵 Оценка: <b>≈") and "грн" in lines[0]
+assert lines[2].startswith("⚠️ Бюджет ≈ 10 000 $") and "% от оценки" in lines[2], lines
+
+# 5. нечего считать — None
+assert T.estimate({"title": "Послуги з обслуговування", "description": ""}, cfg) is None
+print("Примерная стоимость — ОК")
