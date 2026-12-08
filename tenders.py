@@ -1411,7 +1411,7 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
                      + (f" <i>(из файла {esc(psrc.split('«', 1)[-1].rstrip('»'))})</i>" if (psrc or "").startswith("документ") else ""))
     elif "_place" in t:
         lines.append("🎯 Объект: <b>не указан</b> — в описании" + (f" и документах ({checked})" if checked else "")
-                     + " адреса нет, уточните у заказчика")
+                     + " адреса нет; ответьте на карточку файлом документации или уточните у заказчика")
     elif not home:
         lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
     lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
@@ -2324,10 +2324,15 @@ def mail_scan(st, cfg, tg):
                 if not ok:
                     continue
                 cat, main = tender_category(t, cfg)
+                place = find_place([("письмо", frag)])[0]
+                if place and not home and any(w in place.lower() for w in cfg["home_region_words"]):
+                    home = True
                 lines = [f"📧 <b>Тендер из рассылки</b> · {esc(domain)}",
                          f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b>" + (" · Одесская область" if home else ""),
                          WORK_KIND[work_kind(t, cfg)],
                          "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
+                         (f"🎯 Объект: <b>{esc(place)}</b>" if place else
+                          "🎯 Объект: <b>не указан</b> — ответьте на карточку файлом документации"),
                          f"✉️ Письмо: {esc(short(subject, 150))}", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
                 url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
                 mid = tg.send("\n".join(lines), vote_keyboard({}, url, "c" + key[:16]))
@@ -2614,6 +2619,55 @@ def doc_digest(text, name=""):
     return place, out
 
 
+def tg_html(text, entities):
+    """Текст сообщения Telegram + entities → HTML (жирный, курсив, ссылки, код). Смещения — в UTF-16."""
+    if not text:
+        return ""
+    u = text.encode("utf-16-le")
+    tags = {"bold": ("<b>", "</b>"), "italic": ("<i>", "</i>"), "underline": ("<u>", "</u>"),
+            "strikethrough": ("<s>", "</s>"), "code": ("<code>", "</code>")}
+    opens, closes = {}, {}
+    for e in entities or []:
+        a, b = e["offset"], e["offset"] + e["length"]
+        if e["type"] == "text_link":
+            o, c = f'<a href="{esc(e.get("url", ""))}">', "</a>"
+        elif e["type"] in tags:
+            o, c = tags[e["type"]]
+        else:
+            continue
+        opens.setdefault(a, []).append(o)
+        closes.setdefault(b, []).insert(0, c)
+    out, i, n = [], 0, len(u) // 2
+    while i <= n:
+        out += closes.get(i, []) + opens.get(i, [])
+        if i < n:
+            cu = int.from_bytes(u[2 * i:2 * i + 2], "little")
+            step = 2 if 0xD800 <= cu < 0xDC00 else 1
+            out.append(esc(u[2 * i:2 * (i + step)].decode("utf-16-le")))
+            i += step
+        else:
+            i += 1
+    return "".join(out)
+
+
+def card_with_place(card_html, place, src):
+    """Вставляет или заменяет строку «🎯 Объект» в готовой карточке, убирает «адрес компании», ставит отметку."""
+    line = f"🎯 Объект: <b>{esc(place)}</b>" + (f" <i>(из файла {esc(src)})</i>" if src else "")
+    lines = [l for l in card_html.split("\n") if not l.startswith(("ℹ️ Это адрес компании", "<i>🔄 обновлено", "📍 Адрес заказчика"))]
+    for i, l in enumerate(lines):
+        if l.startswith("🎯 Объект"):
+            lines[i] = line
+            break
+    else:
+        at = next((i + 1 for i, l in enumerate(lines) if l.startswith("🏢")), None)
+        if at is None:  # нет строки заказчика — после названия (первая жирная строка после пустой)
+            at = next((i + 1 for i, l in enumerate(lines) if i > 0 and not lines[i - 1].strip() and l.startswith("<b>")), len(lines))
+        lines.insert(at, line)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines) + f"\n\n<i>🔄 обновлено {datetime.now(KYIV):%d.%m %H:%M}</i>"
+
+
 def tg_file(tg, file_id, max_mb=20):
     r = tg.call("getFile", {"file_id": file_id})
     path = ((r or {}).get("result") or {}).get("file_path")
@@ -2628,7 +2682,8 @@ def handle_doc_reply(st, cfg, tg, msg):
     """Документ ответом на карточку тендера: место объекта в карточку + главное из документации ответом."""
     reply = msg.get("reply_to_message") or {}
     mid = reply.get("message_id")
-    hit = next(((k, r) for k, r in st.get("comm_sent", {}).items() if r.get("mid") == mid), None)
+    hit = next(((k, r) for k, r in list(st.get("comm_sent", {}).items()) + list(st.get("sent", {}).items())
+                if r.get("mid") == mid), None)
     if not hit:
         return False
     key, rec = hit
@@ -2645,16 +2700,21 @@ def handle_doc_reply(st, cfg, tg, msg):
                 "Старые .doc/.xls пересохраните в новом формате.", reply_to=msg.get("message_id"))
         return True
     place, parts = doc_digest(text, name)
+    edited = False
     if place:
         rec["place_manual"], rec["place_src"] = place, f"документ «{short(name, 60)}»"
-        if key[:2] in ("zk", "et"):
-            try:
-                relocate(st, cfg, tg, rec["tid"])
-            except Exception:
-                log("Обновление карточки по документу:", traceback.format_exc())
+        # правим карточку на месте: Telegram прислал её текст вместе с ответом (любая площадка)
+        card = tg_html(reply.get("text") or "", reply.get("entities"))
+        if card:
+            payload = {"chat_id": tg.chat, "message_id": mid, "text": card_with_place(card, place, short(name, 60))[:4090],
+                       "parse_mode": "HTML", "disable_web_page_preview": True}
+            if reply.get("reply_markup"):
+                payload["reply_markup"] = reply["reply_markup"]
+            r = tg.call("editMessageText", payload)
+            edited = bool(r and r.get("ok"))
     head = f"📋 <b>Главное из документации</b> · <i>{esc(short(name, 70))}</i>"
     body = "\n".join(parts) if parts else "Ключевых условий по словам не нашёл — посмотрите файл вручную."
-    if place and key[:2] in ("zk", "et"):
+    if edited:
         body += "\n\n<i>Адрес объекта добавлен в карточку.</i>"
     tg.send((head + "\n\n" + body)[:4090], reply_to=mid)
     log("Документ в группе:", rec.get("tid"), name, "| объект:", place or "—", "| разделов:", len(parts))
