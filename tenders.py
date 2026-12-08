@@ -1620,6 +1620,7 @@ def etender_login():
     try:
         r = json.loads(http("https://biz-api.e-tender.ua/api/TokenAuth/Authenticate",
                             data={"userNameOrEmailAddress": login, "password": pw, "rememberClient": False},
+                            headers={"Abp.TenantId": os.environ.get("ETENDER_TENANT", "5")},
                             timeout=40, retries=1).decode("utf-8"))
         tok = ((r.get("result") or {}).get("accessToken")) or ""
         if not tok:
