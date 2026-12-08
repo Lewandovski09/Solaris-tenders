@@ -1233,6 +1233,22 @@ def estimate(t, cfg, text=None):
                     have[kind] += qty
     kw = _inv_kw(t.get("title") or "") or _inv_kw(txt)
     kwh = _kwh(txt)
+    if text is None and not (kw or kwh or eq) and t.get("_docs"):
+        # мощности нет в описании — ищем в файлах документации (те же, что для адреса объекта)
+        cache = t.setdefault("_doc_cache", {})
+        for url in t["_docs"][:5]:
+            if url not in cache:
+                try:
+                    data, name = fetch_doc(url)
+                    cache[url] = doc_text(data, name)
+                except Exception:
+                    cache[url] = ""
+            d = cache[url]
+            kw, kwh = kw or _inv_kw(d), kwh or _kwh(d)
+            if kw or kwh:
+                txt += "\n" + d
+                low = no_gen_inverter(txt.lower())
+                break
     solar = bool(re.search(r"сес\b|сэс|сонячн|солнечн|фотоелектр|фотоэлектр|панел|pv\b|solar", low))
     three = bool(kw and kw > 12) or bool(re.search(r"3\s*-?\s*ф|трифаз|трёхфаз|three.phase", low))
     if kw and not have["inv"]:
@@ -1485,6 +1501,7 @@ def locate_object(t, cfg, max_docs=5):
                 log("документ не скачался:", short(url, 80), type(e).__name__)
                 continue
             txt = doc_text(data, name)
+            t.setdefault("_doc_cache", {})[url] = txt
             checked += 1
             if txt:
                 place, src = find_place([("документ «" + short(name, 60) + "»", txt)])

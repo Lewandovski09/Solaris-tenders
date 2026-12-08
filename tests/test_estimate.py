@@ -49,3 +49,14 @@ assert lines[2].startswith("⚠️ Бюджет ≈ 10 000 $") and "% от оц�
 # 5. нечего считать — None
 assert T.estimate({"title": "Послуги з обслуговування", "description": ""}, cfg) is None
 print("Примерная стоимость — ОК")
+
+# 6. мощность только в файле документации
+import io, zipfile
+b = io.BytesIO()
+with zipfile.ZipFile(b, "w") as z:
+    z.writestr("xl/sharedStrings.xml", "<sst><si><t>Гібридна СЕС потужністю 15 кВт, АКБ 16 кВт·год</t></si></sst>")
+T.fetch_doc = lambda url, max_mb=15: (b.getvalue(), "spec.xlsx")
+e = T.estimate({"title": "Закупівля обладнання та послуг з встановлення гібридної сонячної електростанції",
+                "description": "", "_docs": ["https://f/1"]}, cfg)
+assert e and e["kw"] == 15 and e["kwh"] == 16, e
+print("Мощность из документации — ОК")
