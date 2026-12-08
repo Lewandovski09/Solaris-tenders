@@ -3186,6 +3186,11 @@ def main():
                     d = zakupivli_parse_detail(page)
                     t = {"_texts": [("страница тендера", d["text"])], "_docs": d["docs"]}
                     log("  ссылки на файлы:", sorted(set(re.findall(r'href="([^"]*(?:files|download|document|attach)[^"]*)"', page, re.I)))[:10])
+                    raw = page.replace('\\"', '"').replace("\\/", "/")
+                    log("  url в данных:", sorted(set(u for u in re.findall(r'https?://[^"\s<>\\]+', raw)
+                                                       if re.search(r"(?i)file|doc|\.pdf|\.xlsx?|\.docx?|\.zip|storage|blob|s3", u)))[:15])
+                    for m in re.finditer(r'"(?:documents|files|attachments)"\s*:\s*(\[[^\]]{0,600})', raw):
+                        log("  поле:", m.group(0)[:600])
                     log("  текст:", " | ".join(l for l in d["text"].split("\n") if re.search(r"(?i)кВт|Вт\b|документ|файл|кошторис|панел|інвертор|акумулят", l))[:1500])
                 else:
                     a = a.split("id=")[-1]
