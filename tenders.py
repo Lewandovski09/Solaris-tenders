@@ -1329,7 +1329,14 @@ def doc_text(data, name=""):
                 return _xml_text(z, ["word/document.xml"] + [n for n in names if re.match(r"word/(header|footer)\d*\.xml", n)])
             if "xl/sharedStrings.xml" in names or any(n.startswith("xl/worksheets/") for n in names):
                 return _xml_text(z, ["xl/sharedStrings.xml"] + [n for n in names if n.startswith("xl/worksheets/sheet")][:5])
-            return ""
+            # обычный архив с документацией: читаем файлы внутри
+            out = []
+            for n in [n for n in names if re.search(r"(?i)\.(pdf|docx|xlsx|txt)$", n)][:10]:
+                try:
+                    out.append(doc_text(z.read(n), n))
+                except Exception:
+                    pass
+            return "\n".join(out)
         if data[:5] == b"%PDF-" or low.endswith(".pdf"):
             try:
                 from pypdf import PdfReader
@@ -2459,6 +2466,10 @@ HELP = """<b>Бот тендеров Solaris</b>
 👎 Не наше — не подходит; по этим отметкам видно, что убрать из фильтра
 Нажатие ещё раз снимает отметку. Бот обрабатывает кнопки при следующей проверке — до 15 минут.
 
+<b>Документация</b>
+🎯 Объект — бот сам ищет адрес в описании и открытых файлах тендера.
+📋 Скачали документацию на площадке? Ответьте файлом на карточку тендера (свайп). Бот впишет адрес объекта в карточку и ответит главным: НДС, оплата, сроки, гарантия, требования, что приложить, риски, оборудование. PDF, Word .docx, Excel .xlsx, архив .zip; до 15 минут.
+
 Площадки проверяются раз в час.
 
 <b>Команды</b>
@@ -2530,7 +2541,127 @@ def status_text(st):
             f"Открытых тендеров из присланных: {active}")
 
 
-def handle_commands(st, tg):
+# ---------------------------------------------------------------- разбор документации, присланной в группу
+
+DIGEST = [
+    ("🧾 НДС", r"ПДВ|НДС", 2),
+    ("💳 Оплата", r"оплат|післяплат|передоплат|аванс\b|авансов|розрахун", 2),
+    ("📅 Сроки", r"(?:термін|строк)\w*\s+(?:поставк|виконан|дії|надан|монтаж)|протягом\s+\d+\s+(?:робоч\w+\s+|календарн\w+\s+)?дн|до\s+\d{1,2}\.\d{1,2}\.\d{4}", 3),
+    ("🛡 Гарантия", r"гаранті", 2),
+    ("👷 Требования к участнику", r"досвід|аналогічн\w*\s+(?:договор|монтаж|робіт|об.?єкт)|ліценз|(?<!дис)кваліфікац|кадров|працівник|персонал|допуск\w*\s+до\s+робіт|групою?\s+з\s+електробезпеки", 3),
+    ("📑 Что приложить к предложению", r"(?:надати|додати|подати|надаються|додаються|завантажити)\b.{0,80}(?:документ|довідк|копі|лист|паспорт|специфікац|кошторис|договір|сертифікат)|кошторис|договірн\w+\s+цін", 3),
+    ("⚠️ Риски", r"дискваліф|штраф|пен[яі]\b|неустойк|забезпечення\s+(?:тендерної\s+)?(?:пропозиції|виконання)|банківськ\w+\s+гаранті|відмін\w+\s+закупівл|переоголош|без\s+будь\s+яких\s+зобов", 3),
+    ("⚙️ Оборудование", r"\b\d+(?:[.,]\d+)?\s*(?:кВт|kW|кВт·?год|kWh|А·?год|Ah|А/год|Вт/год)\b|\bdeye\b|luxpower|huawei|growatt|victron|felicity|або\s+аналог|еквівалент", 4),
+    ("🔍 Осмотр объекта", r"огляд\w*\s+(?:об.?єкт|місц)|виїзд\w*\s+на\s+об|відвідуван\w+\s+об", 1),
+    ("💰 Цена / бюджет", r"очікуван\w+\s+вартіст|граничн\w+\s+(?:ціна|вартість)|бюджет\w*\s*[:\-–]|загальн\w+\s+сум", 1),
+]
+
+
+def _unwrap(text):
+    """Склеивает строки, порванные переносом (PDF): строка без точки в конце + следующая с маленькой буквы."""
+    lines = [l.strip() for l in (text or "").split("\n")]
+    out = []
+    for l in lines:
+        if out and out[-1] and l and not re.search(r"[.!?:;]$", out[-1]) and re.match(r"[a-zа-яіїєґ(%]", l):
+            out[-1] += " " + l
+        else:
+            out.append(l)
+    return "\n".join(out)
+
+
+def doc_digest(text, name=""):
+    """Главное из документации — без нейросети: предложения по ключевым словам, по разделам."""
+    text = _unwrap(text)
+    sents, seen = [], set()
+    for line in re.split(r"\n+", text):
+        for sent in _sentences(line):
+            sent = re.sub(r"\s+", " ", sent).strip(" .;:–-")
+            sent = re.sub(r"^(?:№\s*)?\d{1,2}\s+(?=[А-ЯІЇЄҐA-Z])", "", sent)  # номер пункта в начале
+            key = sent.lower()[:120]
+            if len(sent) < 12 or key in seen:
+                continue
+            seen.add(key)
+            sents.append(sent)
+    out, used = [], set()
+    place, _ = find_place([("документ", text)])
+    if place:
+        if re.match(r"(?i)замовника|об.?єкта", place):
+            place = "за адресою " + place
+        out.append(f"🎯 <b>Объект:</b> {esc(place)}")
+    for title, rx, n in DIGEST:
+        cand = []
+        for i, sent in enumerate(sents):
+            if sent in used or not re.search(rx, sent, re.I):
+                continue
+            words = len(sent.split())
+            if title in ("⚙️ Оборудование", "🛡 Гарантия", "🧾 НДС"):
+                if words < 3:
+                    continue
+            elif words < 5:
+                continue  # заголовок без сути («Умови оплати»)
+            if title == "🧾 НДС" and not re.search(r"(?i)без\s+ПДВ|з\s+ПДВ|платник|звільнен|включ", sent):
+                continue
+            if re.search(r"(?i)назва товар|одиниц\w* вимір|№\s*назва|^№", sent):
+                continue  # шапка таблицы
+            score = (2 if re.search(r"\d", sent) else 0) + (1 if 8 <= words <= 45 else 0) \
+                + (1 if re.search(r"(?i)договор|поставк|монтаж|виконан", sent) else 0)
+            cand.append((-score, i, sent))
+        found = [x[2] for x in sorted(cand)[:n]]
+        found.sort(key=lambda x: sents.index(x))
+        used.update(found)
+        if found:
+            out.append(f"\n<b>{title}</b>\n" + "\n".join("• " + esc(short(x, 200)) for x in found))
+    return place, out
+
+
+def tg_file(tg, file_id, max_mb=20):
+    r = tg.call("getFile", {"file_id": file_id})
+    path = ((r or {}).get("result") or {}).get("file_path")
+    if not path:
+        raise RuntimeError("Telegram не отдал файл (больше 20 МБ?)")
+    req = urllib.request.Request(f"https://api.telegram.org/file/bot{tg.token}/{path}", headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read(max_mb * 1024 * 1024 + 1)
+
+
+def handle_doc_reply(st, cfg, tg, msg):
+    """Документ ответом на карточку тендера: место объекта в карточку + главное из документации ответом."""
+    reply = msg.get("reply_to_message") or {}
+    mid = reply.get("message_id")
+    hit = next(((k, r) for k, r in st.get("comm_sent", {}).items() if r.get("mid") == mid), None)
+    if not hit:
+        return False
+    key, rec = hit
+    doc = msg.get("document") or {}
+    name = doc.get("file_name") or "документ"
+    try:
+        data = tg_file(tg, doc["file_id"])
+        text = doc_text(data, name)
+    except Exception as e:
+        tg.send(f"⚠️ Не смог скачать «{esc(name)}»: {esc(str(e)[:120])}", reply_to=msg.get("message_id"))
+        return True
+    if len(text.strip()) < 30:
+        tg.send(f"⚠️ В «{esc(name)}» не нашёл текста. Читаю PDF (не скан), Word .docx, Excel .xlsx и архивы .zip с ними. "
+                "Старые .doc/.xls пересохраните в новом формате.", reply_to=msg.get("message_id"))
+        return True
+    place, parts = doc_digest(text, name)
+    if place:
+        rec["place_manual"], rec["place_src"] = place, f"документ «{short(name, 60)}»"
+        if key[:2] in ("zk", "et"):
+            try:
+                relocate(st, cfg, tg, rec["tid"])
+            except Exception:
+                log("Обновление карточки по документу:", traceback.format_exc())
+    head = f"📋 <b>Главное из документации</b> · <i>{esc(short(name, 70))}</i>"
+    body = "\n".join(parts) if parts else "Ключевых условий по словам не нашёл — посмотрите файл вручную."
+    if place and key[:2] in ("zk", "et"):
+        body += "\n\n<i>Адрес объекта добавлен в карточку.</i>"
+    tg.send((head + "\n\n" + body)[:4090], reply_to=mid)
+    log("Документ в группе:", rec.get("tid"), name, "| объект:", place or "—", "| разделов:", len(parts))
+    return True
+
+
+def handle_commands(st, tg, cfg=None):
     if not tg.token:
         return
     off = st.get("tg_offset", 0)
@@ -2549,6 +2680,12 @@ def handle_commands(st, tg):
             continue
         msg = upd.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id"))
+        if chat == tg.chat and msg.get("document") and msg.get("reply_to_message"):
+            try:
+                handle_doc_reply(st, cfg or load_config(), tg, msg)
+            except Exception:
+                log("Документ в группе:", traceback.format_exc())
+            continue
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             continue
@@ -2856,7 +2993,7 @@ def main():
 
     if mode == "commercial":  # проверить коммерческие площадки сейчас, не дожидаясь часа
         st.setdefault("commercial", {})["last"] = 0
-    handle_commands(st, tg)
+    handle_commands(st, tg, cfg)
     if tg.token and not tg.chat:
         # айди группы ещё не задан: только отвечаем на /id, тендеры не трогаем, чтобы не «потерять» их
         log("TELEGRAM_CHAT_ID не задан — напишите /id в группе и добавьте айди в секреты")
@@ -2894,7 +3031,7 @@ def main():
         weekly_report(st, cfg, tg)
     except Exception:
         log("Сводка:", traceback.format_exc())
-    handle_commands(st, tg)
+    handle_commands(st, tg, cfg)
     st["last_run"] = now_ts()
     prune(st)
     save_state(st)
