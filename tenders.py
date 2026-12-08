@@ -1603,7 +1603,6 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
     lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
     lines += extra
-    lines += ["", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
     return "\n".join(lines)
 
 
@@ -1648,7 +1647,7 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
             log(f"Оценка: {short(t.get('title'), 60)} → ≈{e['total']:.0f} $ (обор. {e['eq']:.0f}, кВт {e['kw']}, кВт·ч {e['kwh']})")
         else:
             log(f"Оценка: {short(t.get('title'), 60)} → нет данных (мощность не указана или нет в прайсе)")
-    return commercial_message(t, src, url, reasons, home, deadline, extra + [f"🆔 {esc(ident)}"], cfg), home
+    return commercial_message(t, src, url, reasons, home, deadline, extra, cfg), home
 
 
 def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
@@ -2535,7 +2534,7 @@ def mail_scan(st, cfg, tg):
                          "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
                          (f"🎯 Объект: <b>{esc(place)}</b>" if place else
                           "🎯 Объект: <b>не указан</b> — ответьте на карточку файлом документации"),
-                         f"✉️ Письмо: {esc(short(subject, 150))}", "🔎 Почему попал: " + esc("; ".join(reasons[:4]))]
+                         f"✉️ Письмо: {esc(short(subject, 150))}"]
                 url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
                 mid = tg.send("\n".join(lines), vote_keyboard({}, url, "c" + key[:16]))
                 if mid is None and not tg.dry:
@@ -3196,6 +3195,11 @@ def main():
                          "_texts": [("условия поставки", " ".join(str(l.get("incotermsDescription") or "") for l in d.get("lots") or []))],
                          "_docs": _walk_doc_urls([d.get("documents"), [l.get("documents") for l in d.get("lots") or []]], [])}
                 place, src, checked = locate_object(t, cfg)
+                v = work_volume(t, cfg)
+                log("ОБЪЁМ", re.sub(r"<[^>]+>", "", volume_line(v)))
+                for u, d in (t.get("_doc_cache") or {}).items():
+                    hits = re.findall(r"[^\n]{0,60}(?:кВт|kW|Вт|панел|модул|інвертор|акумулятор)[^\n]{0,60}", d, re.I)[:8]
+                    log("  файл", u[-40:], "символов", len(d), "|", " || ".join(h.strip() for h in hits)[:900])
                 log(f"ГДЕ {a}: {place or '—'} | {src or ''} | документов {len(t.get('_docs') or [])}, прочитано {checked}, home={is_home(t, cfg)}")
             except Exception as e:
                 log("ГДЕ", a, "ошибка:", type(e).__name__, e)
