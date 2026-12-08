@@ -2420,16 +2420,20 @@ def main():
         for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
             try:
                 if a.startswith("http"):
-                    raw = http(a, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
-                    print("PAGE", a, len(raw))
-                    for m in sorted(set(re.findall(r'href="([^"]+)"', raw))):
-                        if re.search(r"(?i)doc|file|download|\.pdf|\.docx?|\.xlsx?|\.zip", m):
-                            print("  LINK", m[:200])
-                    for m in re.finditer(r"(?i)(місце|адрес|доставк|постав|об.?єкт)[^<]{0,160}", raw):
-                        print("  TXT", re.sub(r"\s+", " ", m.group(0))[:200])
+                    req = urllib.request.Request(a, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        body = r.read()
+                        print("FILE", a, r.status, r.headers.get("Content-Type"), r.headers.get("Content-Disposition"), len(body), body[:8])
                 else:
-                    d = json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8"))
-                    print("ETJSON", json.dumps(d, ensure_ascii=False)[:12000])
+                    r = (json.loads(http(ETENDER_API + "GetTender", data={"id": a}, timeout=40).decode("utf-8")).get("result")) or {}
+                    print("DESC", re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(r.get("description") or "")))[:3000])
+                    print("TDOCS", json.dumps(r.get("documents"), ensure_ascii=False)[:2000])
+                    print("TERMS", json.dumps(r.get("termsOfDeliveries"), ensure_ascii=False)[:1000])
+                    for lot in r.get("lots") or []:
+                        print("LDOCS", json.dumps(lot.get("documents"), ensure_ascii=False)[:3000])
+                        print("INCOT", lot.get("incoterms"), lot.get("incotermsDescription"), lot.get("desireTermOfDelivery"))
+                        for it in (lot.get("items") or [])[:3]:
+                            print("ITEM", json.dumps({k: v for k, v in it.items() if v not in (None, "", [], {}, False)}, ensure_ascii=False)[:1500])
             except Exception as e:
                 print("ERR", a, e)
         return
