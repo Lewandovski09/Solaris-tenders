@@ -227,7 +227,8 @@
     "undp_awards": true,
     "cf_awards": true,
     "anywhere_rx": "(зарядн|портативн)\\w*\\s+(електро)?станці",
-    "anywhere_not_rx": "електромобіл|електрокар|автомобіл|\\bev\\b|електротранспорт"
+    "anywhere_not_rx": "електромобіл|електрокар|автомобіл|\\bev\\b|електротранспорт",
+    "etender_login": false
   },
   "mail": {
     "enabled": true,

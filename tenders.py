@@ -188,6 +188,7 @@ def load_config():
     c["_cat"] = [(name, re.compile(p, re.I), bool(main)) for name, p, main in c.get("categories", [])]
     c["_deye"] = re.compile(c.get("deye_words") or "deye", re.I)
     c["_install"] = re.compile(c.get("install_words") or "монтаж", re.I)
+    CFG_LOGIN["on"] = bool((c.get("commercial") or {}).get("etender_login"))
     return c
 
 
@@ -1604,6 +1605,7 @@ def _walk_cpvs(obj, out):
 
 ETENDER_API = "https://biz-api.e-tender.ua/api/services/app/tender/"
 ETENDER_AUTH = {"token": None, "err": ""}
+CFG_LOGIN = {"on": False}  # из config.json: commercial.etender_login
 
 
 def etender_login():
@@ -1612,6 +1614,9 @@ def etender_login():
     if ETENDER_AUTH["token"]:
         return {"Authorization": "Bearer " + ETENDER_AUTH["token"]}
     if ETENDER_AUTH["err"]:
+        return {}
+    if not CFG_LOGIN["on"]:
+        ETENDER_AUTH["err"] = "вход выключен (commercial.etender_login: false)"
         return {}
     login, pw = os.environ.get("ETENDER_LOGIN", "").strip(), os.environ.get("ETENDER_PASSWORD", "")
     if not (login and pw):
