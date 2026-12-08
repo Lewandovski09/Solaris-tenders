@@ -1259,6 +1259,10 @@ def find_place(texts):
         for m in PLACE_KEY.finditer(txt):
             frag = _place_cut(txt[m.end():m.end() + 260])
             if len(frag) >= 4 and (PLACE_GEO.search(frag) or re.search(r"\b(?:вул|просп|пров)\.|\bвулиц", frag, re.I)):
+                parts = [x.strip() for x in re.split(r"\s+/\s+", frag)]
+                ua = [x for x in parts if re.search(r"[а-яіїєґ]", x, re.I)]
+                if len(parts) > 1 and ua:
+                    frag = ua[0]  # «Odesa Oblast, … / Одеська обл., …» — берём украинскую часть
                 return short(frag, 160), src
     for src, txt in texts:
         txt = re.sub(r"[ \t\xa0]+", " ", txt or "")
