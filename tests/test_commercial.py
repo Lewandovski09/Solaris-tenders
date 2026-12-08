@@ -95,7 +95,7 @@ assert len(sent) == 8, titles   # с 03.12 поставка тоже прихо�
 assert sum("Поставка</b> (без монтажа)" in t for t, _ in sent) == 2 and not any("Щітка" in t for t, _ in sent)
 assert any("UNDP" in t and "hospitals in Odesa" in t and "Одесская область" in t for t, _ in sent)
 assert any("Донорский" in t and "hospital in Odesa" in t and "Монтаж</b>" in t for t, _ in sent)
-assert any("E-Tender" in t and "Одеса" in t and "50 кВт" in t for t, _ in sent)
+assert any("E-Tender" in t and "Одесская область" in t and "50 кВт" in t for t, _ in sent)
 assert any("80 кВт" in t for t, _ in sent) and any("складі" in t for t, _ in sent) and any("гібридної" in t for t, _ in sent)
 assert any("Одеська обл" in t for t, _ in sent if "гібридної" in t)
 # повторный запуск через час — без повторов
