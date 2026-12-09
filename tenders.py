@@ -1643,11 +1643,52 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
             log("Оценка:", traceback.format_exc())
             e = None
         if e:
+            t["_est"] = e["total"]
             extra = list(extra) + estimate_lines(e, t, cfg)
             log(f"Оценка: {short(t.get('title'), 60)} → ≈{e['total']:.0f} $ (обор. {e['eq']:.0f}, кВт {e['kw']}, кВт·ч {e['kwh']})")
         else:
             log(f"Оценка: {short(t.get('title'), 60)} → нет данных (мощность не указана или нет в прайсе)")
     return commercial_message(t, src, url, reasons, home, deadline, extra, cfg), home
+
+
+def queue_digest(st, cfg, t, src, url, deadline):
+    place = (t.get("_place") or (None,))[0]
+    where = place or short_address(region_label(t), brief=True) or "область не указана"
+    st.setdefault("digest", {}).setdefault("queue", []).append({
+        "cat": tender_category(t, cfg)[0], "title": short(t.get("title"), 140), "url": url, "src": src,
+        "where": short(where, 90), "end": deadline.isoformat() if deadline else None,
+        "est": round(t["_est"]) if t.get("_est") else None, "kind": work_kind(t, cfg)})
+
+
+def send_digest(st, cfg, tg, force=False):
+    """Раз в день (digest.hour по Киеву) — одно сообщение со списком тендеров других областей."""
+    dg = st.setdefault("digest", {})
+    q = [x for x in dg.get("queue", []) if not x.get("end") or parse_dt(x["end"]) > datetime.now(timezone.utc)]
+    now = datetime.now(KYIV)
+    today = now.strftime("%Y-%m-%d")
+    if not q:
+        dg["queue"] = []
+        return
+    if not force and (dg.get("last") == today or now.hour < (cfg.get("digest") or {}).get("hour", 9)):
+        return
+    q.sort(key=lambda x: (x["cat"][:2] not in ("☀️", "🔋"), x.get("end") or "9"))
+    head = f"🗂 <b>Тендеры других областей</b> · {len(q)}\n<i>Одесская область приходит сразу отдельными карточками</i>\n"
+    chunks, cur = [], head
+    for i, x in enumerate(q, 1):
+        end = parse_dt(x["end"]) if x.get("end") else None
+        line = (f"\n{i}. {x['cat'].split()[0]} <a href=\"{esc(x['url'])}\">{esc(x['title'])}</a>\n"
+                f"    📍 {esc(x['where'])}" + (f" · ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "")
+                + (f" · 💵 ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "") + f" · {esc(x['src'])}")
+        if len(cur) + len(line) > 3900:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+    chunks.append(cur)
+    for c in chunks:
+        if tg.send(c) is None and not tg.dry:
+            return  # повторим при следующей проверке
+    dg["queue"], dg["last"] = [], today
+    log(f"Сводка других областей: {len(q)}")
 
 
 def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
@@ -1658,6 +1699,14 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     text, home = commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident)
     if text is None:
         return False
+    if not home and (cfg.get("digest") or {}).get("enabled", True):
+        # другие области — не карточкой, а в ежедневную сводку
+        queue_digest(st, cfg, t, src, url, deadline)
+        st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 300), "at": now_ts(),
+                                              "mid": None, "digest": True, "final": True, "cat": tender_category(t, cfg)[0],
+                                              "home": False, "url": url, "src": src,
+                                              "end": deadline.isoformat() if deadline else None}
+        return True
     mid = tg.send(text, vote_keyboard({}, url, "c" + key[:16]))
     if mid is None and not tg.dry:
         return None  # повторим в следующий раз
@@ -2536,6 +2585,14 @@ def mail_scan(st, cfg, tg):
                           "🎯 Объект: <b>не указан</b> — ответьте на карточку файлом документации"),
                          f"✉️ Письмо: {esc(short(subject, 150))}"]
                 url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
+                if not home and (cfg.get("digest") or {}).get("enabled", True):
+                    st.setdefault("digest", {}).setdefault("queue", []).append({
+                        "cat": cat, "title": short(title, 140), "url": url, "src": "рассылка " + domain,
+                        "where": short(place or "область не указана", 90), "end": None, "est": None, "kind": ""})
+                    st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(),
+                                                          "mid": None, "digest": True, "final": True, "cat": cat,
+                                                          "home": False, "url": url, "src": "mail:" + domain}
+                    continue
                 mid = tg.send("\n".join(lines), vote_keyboard({}, url, "c" + key[:16]))
                 if mid is None and not tg.dry:
                     ms["last_uid"] = uid - 1  # повторим письмо в следующий раз
@@ -2659,7 +2716,8 @@ HELP = """<b>Бот тендеров Solaris</b>
 Ищет коммерческие и донорские тендеры на СЭС, солнечные панели, инверторы, АКБ и резервное питание. Государственные тендеры Prozorro не присылает.
 
 <b>Что присылает</b>
-💼 Коммерческие тендеры частных компаний (Zakupivli.Pro, E-Tender): Одесская область — всё подходящее, другие области — только СЭС и гибридные станции
+💼 Коммерческие тендеры частных компаний (Zakupivli.Pro, E-Tender)
+🎯 <b>Одесская область</b> — сразу отдельной карточкой с кнопками. Другие области (только СЭС, гибридные станции, портативные станции) — одним списком 🗂 раз в день утром
 💼 Донорские тендеры для Украины (Contracts Finder, ПРООН)
 📧 Тендеры из рассылок площадок, на которые подписан Solaris (SmartTender, ЕБРР, Mercell…)
 🔥 — СЭС и гибридные станции; ⚡ — меньше 3 дней на подготовку; 🟢 — оборудование Deye. Поставка без монтажа не присылается
@@ -3312,6 +3370,10 @@ def main():
         if m["fails"] >= 3:
             alert_once(st, tg, "mail-down", "⚠️ Не получается прочитать почту с рассылками тендеров 3 раза подряд.", 24)
     reminders(st, cfg, tg)
+    try:
+        send_digest(st, cfg, tg)
+    except Exception:
+        log("Сводка областей:", traceback.format_exc())
     try:
         weekly_report(st, cfg, tg)
     except Exception:

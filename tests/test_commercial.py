@@ -5,7 +5,7 @@ os.environ["STATE_DIR"] = tempfile.mkdtemp()
 os.environ.pop("TELEGRAM_TOKEN", None)
 import tenders as T
 
-cfg = T.load_config(); cfg["commercial"]["smarttender"] = True
+cfg = T.load_config(); cfg["commercial"]["smarttender"] = True; cfg["digest"] = {"enabled": False}
 
 def st_item(i, subject, code, region):
     return {"Id": i, "Number": str(i), "Subject": subject, "InitialRate": {"Amount": 0.0},

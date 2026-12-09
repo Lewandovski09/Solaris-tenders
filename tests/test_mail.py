@@ -7,7 +7,7 @@ os.environ["STATE_DIR"] = tempfile.mkdtemp()
 os.environ["MAIL_USER"] = "x@gmail.com"; os.environ["MAIL_APP_PASSWORD"] = "abcd efgh ijkl mnop"
 os.environ.pop("TELEGRAM_TOKEN", None)
 import tenders as T
-cfg = T.load_config()
+cfg = T.load_config(); cfg["digest"] = {"enabled": False}
 
 html_body = """<p>Нові тендери за вашою підпискою:</p>
 <p><a href="https://smarttender.biz/komertsiyni-torgy/111/">Монтаж гібридної сонячної електростанції 30 кВт, м. Одеса</a></p>

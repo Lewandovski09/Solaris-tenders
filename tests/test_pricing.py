@@ -26,7 +26,7 @@ Longi Hi-MO 7 LR8-66HGD,620 Вт,110,110,110,110,Ожидаем
 """
 T.http = lambda url, **kw: CSV.encode()
 T.RATES["USD"] = 42.0
-cfg = T.load_config()
+cfg = T.load_config(); cfg["digest"] = {"enabled": False}  # карточки других областей проверяем как раньше
 cfg["pricing"] = {"enabled": True, "delivery_pct": 2, "margin_pct": 10, "min_profit_usd": 800}
 rows = T.load_prices(cfg)
 assert len(rows) == 8 and T.PRICES["date"] == "03.12", (rows, T.PRICES)
