@@ -2339,16 +2339,21 @@ def commercial_scan(st, cfg, tg):
         if not cc.get(name):
             continue
         s = st.setdefault(name, {})
+        quiet = name in ("results", "undp_awards", "cf_awards")  # итоги — второстепенно, в группу не пишем
         try:
             fn(st, cfg, tg)
-            if s.get("fails", 0) >= 3:
-                tg.send(f"✅ {names[name]}: коммерческие тендеры снова загружаются.")
+            if s.get("fails", 0) >= 3 and not quiet:
+                tg.send(f"✅ {names[name]} снова работает — тендеры загружаются.")
             s["fails"] = 0
         except Exception as e:
             s["fails"] = s.get("fails", 0) + 1
             log(name, traceback.format_exc())
-            if s["fails"] >= 3:
-                alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: коммерческие тендеры не загружаются {s['fails']} раз подряд ({esc(str(e)[:200])}). Prozorro работает как обычно.", 24)
+            if s["fails"] >= 3 and not quiet:
+                code = re.search(r"HTTP Error (\d{3})", str(e))
+                why = (f"сайт площадки не отвечает (ошибка {code.group(1)} на их стороне)" if code and code.group(1).startswith("5")
+                       else esc(str(e)[:150]))
+                alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: тендеры не загружаются {s['fails']} раза подряд — {why}. "
+                           "Остальные площадки работают; бот сам напишет, когда сайт заработает.", 24)
 
 
 # ---------------------------------------------------------------- тендеры из почтовых рассылок (Gmail)
