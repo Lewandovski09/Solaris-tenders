@@ -2352,7 +2352,7 @@ def commercial_scan(st, cfg, tg):
                 code = re.search(r"HTTP Error (\d{3})", str(e))
                 why = (f"сайт площадки не отвечает (ошибка {code.group(1)} на их стороне)" if code and code.group(1).startswith("5")
                        else esc(str(e)[:150]))
-                alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: тендеры не загружаются {s['fails']} раза подряд — {why}. "
+                alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: тендеры не загружаются {s['fails']} {plural(s['fails'], 'раз', 'раза', 'раз')} подряд — {why}. "
                            "Остальные площадки работают; бот сам напишет, когда сайт заработает.", 24)
 
 
@@ -3400,7 +3400,7 @@ def prozorro_run(st, cfg, tg, start, pz):
         pz["fails"] = pz.get("fails", 0) + 1
         log("Лента Prozorro:", traceback.format_exc())
         if pz["fails"] >= 3:
-            alert_once(st, tg, "prozorro-down", f"⚠️ Prozorro не отвечает {pz['fails']} проверки подряд ({esc(str(e)[:200])}). Пропущенные тендеры подтянутся, когда заработает.", 6)
+            alert_once(st, tg, "prozorro-down", f"⚠️ Prozorro не отвечает {pz['fails']} {plural(pz['fails'], 'проверку', 'проверки', 'проверок')} подряд ({esc(str(e)[:200])}). Пропущенные тендеры подтянутся, когда заработает.", 6)
     try:
         process_queue(st, cfg, tg, start + RUN_BUDGET_SEC)
     except Exception:
