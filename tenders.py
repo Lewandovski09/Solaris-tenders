@@ -3223,6 +3223,19 @@ def purge_gov(st, cfg, tg):
 
 def main():
     mode = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("MODE") or "check").strip()
+    if mode == "probe":  # диагностика: что площадка отвечает боту (только в журнал, память не трогаем)
+        for u in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": UA, "Accept": "text/html"})
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    b = r.read()
+                    print("PROBE", u, r.status, len(b), dict(r.headers))
+            except urllib.error.HTTPError as e:
+                print("PROBE", u, e.code, dict(e.headers or {}))
+                print((e.read() or b"")[:1500].decode("utf-8", "replace"))
+            except Exception as e:
+                print("PROBE", u, "ERR", repr(e))
+        return
     start = now_ts()
     cfg = load_config()
     st = load_state()
