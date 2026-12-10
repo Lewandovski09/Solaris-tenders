@@ -454,6 +454,38 @@ def short(s, n):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+_RU_CACHE = {}
+
+
+def _lat_cyr(s):
+    return len(re.findall(r"[A-Za-z]", s)), len(re.findall(r"[А-Яа-яІіЇїЄєҐґЁё]", s))
+
+
+def to_ru(s, n=None):
+    """Английский текст карточки — по-русски. «Укр / English» — берём украинскую часть.
+    Остальное (украинский, русский) не трогаем. Если перевод не получился — оставляем как есть."""
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    if not s:
+        return s
+    parts = [x.strip() for x in re.split(r"\s+/\s+", s) if x.strip()]
+    if len(parts) > 1:
+        cyr = [x for x in parts if _lat_cyr(x)[1] > _lat_cyr(x)[0]]
+        if cyr:
+            s = " / ".join(dict.fromkeys(cyr))
+    lat, cyr = _lat_cyr(s)
+    if lat > max(8, cyr) and os.environ.get("NO_TRANSLATE") != "1":
+        if s not in _RU_CACHE:
+            try:
+                q = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": "ru", "dt": "t", "q": s[:1500]})
+                data = http_json("https://translate.googleapis.com/translate_a/single?" + q, timeout=15, retries=2)
+                _RU_CACHE[s] = "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip() or s
+            except Exception as e:
+                log("перевод:", type(e).__name__, e)
+                _RU_CACHE[s] = s
+        s = _RU_CACHE[s]
+    return short(s, n) if n else s
+
+
 def short_address(a, brief=False):
     """Адрес заказчика без «Україна», индекса и лишних слов; brief — только населённый пункт и область."""
     parts = []
@@ -1589,11 +1621,11 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
         lines.append(WORK_KIND[work_kind(t, cfg)])
     pe = t.get("procuringEntity") or {}
     amount, cur, _ = tender_value(t)
-    lines += ["", f"<b>{esc(short(t.get('title'), 300))}</b>", "",
-              ] + ([f"🏢 Заказчик: {esc(short(pe.get('name'), 150))}"] if pe.get("name") else [])
+    lines += ["", f"<b>{esc(to_ru(t.get('title'), 300))}</b>", "",
+              ] + ([f"🏢 Заказчик: {esc(to_ru(pe.get('name'), 150))}"] if pe.get("name") else [])
     place, psrc, checked = t.get("_place") or (None, None, 0)
     if place:
-        lines.append(f"🎯 Объект: <b>{esc(place)}</b>"
+        lines.append(f"🎯 Объект: <b>{esc(to_ru(place))}</b>"
                      + (f" <i>(из файла {esc(psrc.split('«', 1)[-1].rstrip('»'))})</i>" if (psrc or "").startswith("документ") else ""))
     elif "_place" in t:
         lines.append("🎯 Объект: <b>не указан</b> — в описании" + (f" и документах ({checked})" if checked else "")
@@ -1654,10 +1686,14 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
 def queue_digest(st, cfg, t, src, url, deadline):
     place = (t.get("_place") or (None,))[0]
     where = place or short_address(region_label(t), brief=True) or "область не указана"
+    amount, cur, _ = tender_value(t)
     st.setdefault("digest", {}).setdefault("queue", []).append({
-        "cat": tender_category(t, cfg)[0], "title": short(t.get("title"), 140), "url": url, "src": src,
-        "where": short(where, 90), "end": deadline.isoformat() if deadline else None,
-        "est": round(t["_est"]) if t.get("_est") else None, "kind": work_kind(t, cfg)})
+        "cat": tender_category(t, cfg)[0], "title": to_ru(t.get("title"), 250), "url": url, "src": src,
+        "where": to_ru(where, 140), "end": deadline.isoformat() if deadline else None,
+        "who": to_ru((t.get("procuringEntity") or {}).get("name"), 120) or None,
+        "budget": fmt_money(amount, cur) if amount else None,
+        "est": round(t["_est"]) if t.get("_est") else None,
+        "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg)})
 
 
 def send_digest(st, cfg, tg, force=False):
@@ -1676,9 +1712,14 @@ def send_digest(st, cfg, tg, force=False):
     chunks, cur = [], head
     for i, x in enumerate(q, 1):
         end = parse_dt(x["end"]) if x.get("end") else None
-        line = (f"\n{i}. {x['cat'].split()[0]} <a href=\"{esc(x['url'])}\">{esc(x['title'])}</a>\n"
-                f"    📍 {esc(x['where'])}" + (f" · ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "")
-                + (f" · 💵 ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "") + f" · {esc(x['src'])}")
+        kind = re.sub(r"</?b>", "", WORK_KIND.get(x.get("kind") or "", "")).split(",")[0]
+        line = (f"\n{i}. {x['cat'].split()[0]} <a href=\"{esc(x['url'])}\">{esc(to_ru(x['title']))}</a>\n"
+                + (f"    {kind}\n" if kind else "")
+                + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
+                + f"    📍 {esc(to_ru(x['where']))}\n"
+                + f"    💰 Бюджет: {x['budget'] or 'не указан'}"
+                + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "")
+                + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n   ") + f" · {esc(x['src'])}\n")
         if len(cur) + len(line) > 3900:
             chunks.append(cur)
             cur = ""
