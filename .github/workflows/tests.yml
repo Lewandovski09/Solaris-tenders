@@ -1,0 +1,23 @@
+name: tests
+
+# Тесты — отдельно от расписания: падение теста не останавливает бота, но видно в Actions и в письме GitHub.
+on:
+  push:
+    paths: ["tenders.py", "config.json", "tests/**", ".github/workflows/tests.yml"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -q pytest "pypdf==5.1.0"
+      - run: python -m pytest -q
