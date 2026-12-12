@@ -37,22 +37,10 @@ jobs:
 
       - name: Загрузить память бота
         id: load
-        run: |
-          mkdir -p state
-          # 0 — ветка есть, 2 — ветки нет (первый запуск). Любой другой код — сбой сети/доступа:
-          # останавливаемся, иначе бот начнёт с пустой памятью и пришлёт всё заново
-          set +e
-          git ls-remote --exit-code --heads origin state >/dev/null 2>&1
-          rc=$?
-          set -e
-          if [ "$rc" = 0 ]; then
-            git fetch -q --depth=1 origin state
-            git show FETCH_HEAD:state.json > state/state.json
-            git rev-parse FETCH_HEAD > state/.prev_sha
-          elif [ "$rc" != 2 ]; then
-            echo "::error::Не удалось прочитать ветку state (git ls-remote вернул $rc) — запуск остановлен, память не тронута"
-            exit 1
-          fi
+        env:
+          STATE_KEY: ${{ secrets.TENDERS_STATE_KEY }}
+        # при сбое чтения или расшифровки скрипт останавливает запуск: бот не начнёт с пустой памятью
+        run: bash scripts/state.sh load
 
       - name: Проверка тендеров
         id: run
@@ -72,20 +60,9 @@ jobs:
 
       # Сохраняем и после сбоя/таймаута запуска: бот пишет память по ходу работы, и уже отправленные
       # карточки не должны прийти повторно. Повреждённый файл не сохраняем.
+      # Если задан секрет TENDERS_STATE_KEY — память хранится зашифрованной (state.enc).
       - name: Сохранить память бота
         if: always() && steps.load.outcome == 'success' && steps.run.outcome != 'skipped' && contains(fromJSON('["check","commercial","cleanup","refresh","purge_gov","delete","relocate","setplace"]'), github.event.inputs.mode || 'check')
-        run: |
-          [ -f state/state.json ] || exit 0
-          python -c "import json,sys; d=json.load(open('state/state.json')); sys.exit(0 if isinstance(d, dict) and d else 1)" \
-            || { echo "::error::state.json пустой или повреждён — не сохраняю, в ветке state осталась прошлая версия"; exit 1; }
-          remote="https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
-          cd state
-          git init -q
-          git checkout -q -b state
-          git add state.json
-          git -c user.name="tenders-bot" -c user.email="tenders-bot@users.noreply.github.com" commit -qm "state $(date -u +%FT%TZ)"
-          # прошлая версия памяти — в ветку state-prev (откат на шаг назад, если что-то пойдёт не так)
-          if [ -f .prev_sha ]; then
-            git fetch -q --depth=1 "$remote" state && git push -qf "$remote" "FETCH_HEAD:refs/heads/state-prev" || echo "::warning::не обновилась state-prev"
-          fi
-          git push -qf "$remote" state
+        env:
+          STATE_KEY: ${{ secrets.TENDERS_STATE_KEY }}
+        run: bash scripts/state.sh save

@@ -3580,7 +3580,7 @@ def main():
     except StateCorrupt as e:
         log(str(e))
         tg.send("🆘 Память бота тендеров повреждена — бот остановлен, чтобы не прислать всё заново и не затереть её. "
-                "Проверьте ветку <code>state</code> в репозитории (можно вернуть прошлую версию state.json).")
+                "Проверьте ветку <code>state</code> в репозитории (прошлая версия памяти — в ветке <code>state-prev</code>).")
         sys.exit(1)
     RUN["st"], RUN["saved"] = st, now_ts()
     if CFG_ERRORS:
