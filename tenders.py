@@ -26,9 +26,14 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 KYIV = ZoneInfo("Europe/Kyiv")
+NEW_YORK = ZoneInfo("America/New_York")
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.environ.get("STATE_DIR", os.path.join(HERE, "state"))
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
+TG_LIMIT = 3900          # длина одного сообщения (Telegram режет на 4096 UTF-16, эмодзи считаются за 2)
+TG_GAP_SEC = 3.1         # в группу Telegram разрешает ~20 сообщений в минуту
+TG_MAX_WAIT = 60         # дольше ждать 429 не будем — отложим до следующей проверки
+STOP_AFTER_SEC = int(os.environ.get("STOP_AFTER_SEC", str(14 * 60)))  # GitHub убивает задание через 20 минут
 API = "https://public-api.prozorro.gov.ua/api/2.5"
 TENDER_URL = "https://prozorro.gov.ua/tender/{}"
 PLAN_URL = "https://prozorro.gov.ua/plan/{}"
@@ -88,6 +93,11 @@ def esc(s):
     return html.escape(str(s or ""), quote=False)
 
 
+def esc_attr(s):
+    """Для href="…": кавычка в ссылке иначе ломает всё сообщение."""
+    return html.escape(str(s or ""), quote=True)
+
+
 def http(url, data=None, headers=None, timeout=30, retries=3):
     hdrs = {"User-Agent": UA, "Accept": "application/json"}
     if headers:
@@ -109,14 +119,15 @@ def http(url, data=None, headers=None, timeout=30, retries=3):
                 return r.read()
         except urllib.error.HTTPError as e:
             last = e
-            if e.code in (404, 410):
-                raise
             if e.code == 429:
                 time.sleep(10 * (attempt + 1))
                 continue
+            if e.code < 500:
+                raise  # 4xx не исправится от повтора
         except Exception as e:  # сеть, таймаут
             last = e
-        time.sleep(2 * (attempt + 1))
+        if attempt + 1 < retries:
+            time.sleep(2 * (attempt + 1))
     raise last
 
 
@@ -128,9 +139,16 @@ def parse_dt(s):
     if not s:
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except (ValueError, AttributeError, TypeError):
         return None
+    # время без пояса — киевское; иначе сравнение с datetime.now(timezone.utc) падает с TypeError
+    return dt if dt.tzinfo else dt.replace(tzinfo=KYIV)
+
+
+def with_kyiv(dt):
+    """Пояс Киева только если его нет (не затираем смещение, которое прислала площадка)."""
+    return dt if dt is None or dt.tzinfo else dt.replace(tzinfo=KYIV)
 
 
 def fmt_dt(dt):
@@ -161,33 +179,123 @@ def days_left(dt):
 
 # ---------------------------------------------------------------- состояние
 
+class StateCorrupt(Exception):
+    pass
+
+
+def state_file():
+    # читаем при каждом вызове: тесты и запуски могут менять STATE_DIR
+    return os.path.join(os.environ.get("STATE_DIR", STATE_DIR), "state.json")
+
+
 def load_state():
+    """Нет файла — первый запуск ({}). Файл есть, но не читается — останавливаемся:
+    иначе бот «забудет» всё, пришлёт тендеры заново и перезапишет память пустой."""
     try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+        with open(state_file(), encoding="utf-8") as f:
+            st = json.load(f)
     except FileNotFoundError:
         return {}
-    except Exception:
-        log("state.json повреждён, начинаю заново:", traceback.format_exc())
-        return {"_corrupt": True}
+    except Exception as e:
+        raise StateCorrupt(f"state.json не читается: {e}") from e
+    if not isinstance(st, dict):
+        raise StateCorrupt("state.json не словарь")
+    return st
 
 
 def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
+    path = state_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, separators=(",", ":"))
-    os.replace(tmp, STATE_FILE)
+    os.replace(tmp, path)
+
+
+RUN = {"start": time.time(), "st": None, "saved": 0.0}
+
+
+def out_of_time():
+    """Пора заканчивать: дальше рискуем, что GitHub убьёт задание и отправленное не запишется в память."""
+    return now_ts() - RUN["start"] > STOP_AFTER_SEC
+
+
+def checkpoint(st, every=20):
+    """Промежуточное сохранение памяти после отправки — если запуск оборвётся, карточки не повторятся."""
+    if RUN.get("st") is st and now_ts() - RUN["saved"] >= every:
+        save_state(st)
+        RUN["saved"] = now_ts()
+
+
+def cb_key(key):
+    """Ключ для кнопок коммерческого тендера: хэш полного ключа (первые 16 символов у Zakupivli совпадают)."""
+    return "c~" + hashlib.sha1(key.encode()).hexdigest()[:20]
+
+
+_TAG = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)[^>]*>")
+
+
+def split_html(text, limit=TG_LIMIT):
+    """Делит HTML-сообщение на части по строкам; открытые теги закрываются в конце части и
+    открываются заново в следующей, так что разметка и сущности (&amp;) никогда не режутся."""
+    if len(text) <= limit:
+        return [text]
+    lines = []
+    for ln in text.split("\n"):
+        if len(ln) <= limit - 300:
+            lines.append(ln)
+        else:  # одна огромная строка — режем её простой текст
+            plain = html.unescape(re.sub(r"<[^>]+>", "", ln))
+            lines += [esc(plain[i:i + 600]) for i in range(0, len(plain), 600)]
+    chunks, cur, stack, started = [], "", [], False
+    for ln in lines:
+        cand = cur + "\n" + ln if started else cur + ln
+        if started and len(cand) > limit - 150:
+            chunks.append(cur + "".join(f"</{n}>" for n, _ in reversed(stack)))
+            cur = "".join(o for _, o in stack) + ln
+        else:
+            cur = cand
+        started = True
+        for m in _TAG.finditer(ln):
+            name = m.group(2).lower()
+            if m.group(1):
+                for i in range(len(stack) - 1, -1, -1):
+                    if stack[i][0] == name:
+                        del stack[i]
+                        break
+            else:
+                stack.append((name, m.group(0)))
+    chunks.append(cur)
+    return [c for c in chunks if c.strip()]
+
+
+def fit_html(text, limit=TG_LIMIT):
+    """Для правки сообщения (одно сообщение): обрезаем по целым строкам."""
+    parts = split_html(text, limit - 10)
+    return parts[0] + ("\n…" if len(parts) > 1 else "")
+
+
+CFG_ERRORS = []
+
+
+def _rx(p, default=None):
+    """Регулярка из config.json; ошибка в одном слове не должна останавливать бота."""
+    try:
+        return re.compile(p, re.I)
+    except re.error as e:
+        CFG_ERRORS.append(f"{p[:60]} — {e}")
+        return re.compile(default, re.I) if default else None
 
 
 def load_config():
     with open(os.path.join(HERE, "config.json"), encoding="utf-8") as f:
         c = json.load(f)
-    c["_kw"] = [(re.compile(p, re.I), label) for p, label in c["keywords"]]
-    c["_ex"] = [re.compile(p, re.I) for p in c["exclude_words"]]
-    c["_cat"] = [(name, re.compile(p, re.I), bool(main)) for name, p, main in c.get("categories", [])]
-    c["_deye"] = re.compile(c.get("deye_words") or "deye", re.I)
-    c["_install"] = re.compile(c.get("install_words") or "монтаж", re.I)
+    CFG_ERRORS.clear()
+    c["_kw"] = [(r, label) for r, label in ((_rx(p), label) for p, label in c["keywords"]) if r]
+    c["_ex"] = [r for r in (_rx(p) for p in c["exclude_words"]) if r]
+    c["_cat"] = [(name, r, bool(main)) for name, r, main in ((n, _rx(p), m) for n, p, m in c.get("categories", [])) if r]
+    c["_deye"] = _rx(c.get("deye_words") or "deye", "deye")
+    c["_install"] = _rx(c.get("install_words") or "монтаж", "монтаж")
     CFG_LOGIN["on"] = bool((c.get("commercial") or {}).get("etender_login"))
     return c
 
@@ -212,37 +320,52 @@ class TG:
                 body = e.read().decode("utf-8", "replace")
                 if e.code == 429:
                     try:
-                        wait = json.loads(body)["parameters"]["retry_after"]
+                        wait = int(json.loads(body)["parameters"]["retry_after"])
                     except Exception:
                         wait = 5
+                    if wait > TG_MAX_WAIT:
+                        log("Telegram", method, f"429: ждать {wait} с — откладываю до следующей проверки")
+                        return None
                     time.sleep(wait + 1)
+                    continue
+                if e.code >= 500:
+                    time.sleep(3)
                     continue
                 if not quiet and "message is not modified" not in body:
                     log("Telegram", method, e.code, body[:300])
                 return None
             except Exception as e:
                 log("Telegram", method, e)
+                # таймаут ответа: сообщение могло уже уйти — не повторяем сразу, иначе карточка придёт дважды
+                if method.startswith("send") and "timed out" in str(e).lower():
+                    return None
                 time.sleep(3)
         return None
 
     def send(self, text, buttons=None, chat=None, reply_to=None):
+        """Длинный текст уходит несколькими сообщениями; кнопки — под первым. Возвращает id первого."""
         if not self.token or not (chat or self.chat):
             log("[dry-run]\n" + re.sub(r"<[^>]+>", "", text))
             return None
-        payload = {"chat_id": chat or self.chat, "text": text[:4090], "parse_mode": "HTML",
-                   "disable_web_page_preview": True}
-        if buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
-        if reply_to:
-            payload["reply_to_message_id"] = reply_to
-            payload["allow_sending_without_reply"] = True
-        if self.sent_now:
-            time.sleep(1.1)  # не больше ~1 сообщения в секунду в группу
-        self.sent_now += 1
-        r = self.call("sendMessage", payload)
-        if r and r.get("ok"):
-            return r["result"]["message_id"]
-        return None
+        first = None
+        for i, part in enumerate(split_html(text)):
+            payload = {"chat_id": chat or self.chat, "text": part, "parse_mode": "HTML",
+                       "disable_web_page_preview": True}
+            if buttons and i == 0:
+                payload["reply_markup"] = {"inline_keyboard": buttons}
+            if reply_to or first:
+                payload["reply_to_message_id"] = first or reply_to
+                payload["allow_sending_without_reply"] = True
+            if self.sent_now:
+                time.sleep(TG_GAP_SEC)  # лимит Telegram для групп
+            self.sent_now += 1
+            r = self.call("sendMessage", payload)
+            mid = r["result"]["message_id"] if r and r.get("ok") else None
+            if i == 0:
+                if mid is None:
+                    return None
+                first = mid
+        return first
 
 
 def alert_once(st, tg, key, text, every_hours=12):
@@ -349,9 +472,27 @@ def load_rates():
 
 
 def to_uah(amount, cur):
+    """None — сумма не указана или валюта неизвестна (раньше молча считалась по курсу доллара)."""
     if amount is None:
         return None
-    return amount * RATES.get(cur or "UAH", RATES["USD"])
+    rate = RATES.get(cur or "UAH")
+    if rate is None:
+        log("Неизвестная валюта, сумма не пересчитана:", cur)
+        return None
+    return amount * rate
+
+
+VAT = 0.20
+
+
+def budget_net_uah(t):
+    """Бюджет тендера в грн без НДС — для сравнения с прайсом (цены прайса и оценка без НДС).
+    Prozorro: valueAddedTaxIncluded=False — сумма уже без НДС; True или не указано — считаем, что с НДС."""
+    amount, cur, vat = tender_value(t)
+    uah = to_uah(amount, cur) if amount else None
+    if uah is None:
+        return None
+    return uah if vat is False else uah / (1 + VAT)
 
 
 # «встановлення ділових відносин», «встановлення ціни» и т.п. — это не монтаж
@@ -427,15 +568,17 @@ def match_tender(t, cfg):
     home = is_home(t, cfg)
     amount, cur, _ = tender_value(t)
     uah = to_uah(amount, cur)
+    # сумма в неизвестной валюте: порог проверить нельзя — не отсеиваем, пусть решит человек
+    cmp_uah = uah if uah is not None else (None if amount is None else float("inf"))
     if home:
-        if cfg.get("home_min_uah") and (uah or 0) < cfg["home_min_uah"]:
+        if cfg.get("home_min_uah") and (cmp_uah or 0) < cfg["home_min_uah"]:
             return False, reasons, home, uah, "сумма ниже порога для Одесской области"
         return True, reasons, home, uah, ""
     if cfg.get("only_home"):
         return False, reasons, home, uah, "не Одесская область"
     if not cfg.get("outside_min_uah"):
         return True, reasons, home, uah, ""
-    if uah is None or uah < cfg["outside_min_uah"]:
+    if cmp_uah is None or cmp_uah < cfg["outside_min_uah"]:
         return False, reasons, home, uah, f"не Одесская область и сумма {fmt_money(uah)} меньше {fmt_money(cfg['outside_min_uah'])}"
     return True, reasons, home, uah, ""
 
@@ -601,40 +744,60 @@ def vote_keyboard(s, url, key):
     return [[{"text": open_text, "url": url}], row]
 
 
-def find_by_key(st, key):
+def find_by_key(st, key, mid=None):
+    """Запись по ключу кнопки. Новые кнопки: c~<хэш> — точное совпадение.
+    Старые (c + 16 символов) — по префиксу; среди совпавших берём ту, чьё сообщение нажали."""
     kind, pref = key[:1], key[1:]
     store = {"p": st.get("plans_sent", {}), "c": st.get("comm_sent", {})}.get(kind, st.get("sent", {}))
-    for k, rec in store.items():
-        if k.startswith(pref):
-            return k, rec
-    return None, None
+    if pref.startswith("~"):
+        for k, rec in store.items():
+            if cb_key(k) == key:
+                return k, rec
+        return None, None
+    hits = [(k, rec) for k, rec in store.items() if k.startswith(pref)]
+    if mid is not None:
+        for k, rec in hits:
+            if rec.get("mid") == mid:
+                return k, rec
+    return hits[0] if hits else (None, None)
 
 
 def handle_vote(st, tg, cq):
     data = cq.get("data") or ""
     user = cq.get("from") or {}
     name = short(" ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or user.get("username") or "?", 20)
+    uid = str(user.get("id") or name)
     msg = cq.get("message") or {}
     parts = data.split(":")
     if len(parts) != 3 or parts[0] != "v":
         return
     act, key = parts[1], parts[2]
-    k, rec = find_by_key(st, key)
+    k, rec = find_by_key(st, key, msg.get("message_id"))
     if not rec:
         tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Этот тендер бот уже не помнит"})
         return
     v = rec.setdefault("votes", {})
     note = ""
     if act in ("y", "n"):
-        other = "n" if act == "y" else "y"
-        lst = v.setdefault(act, [])
-        if name in lst:
-            lst.remove(name)
+        # голос привязан к id пользователя (два «Ивана» больше не мешают друг другу); имена — только для кнопок
+        who = v.setdefault("u", {})
+        prev = who.get(uid)
+        if prev:
+            pact, pname = prev
+            if pname in v.get(pact, []):
+                v[pact].remove(pname)
+        else:  # голоса до 12.2026 записаны только именем: «ничьё» имя считаем голосом этого человека
+            def unclaimed(a):
+                return v.get(a, []).count(name) > sum(1 for x in who.values() if x == [a, name])
+            pact = next((a for a in ("y", "n") if unclaimed(a)), None)
+            if pact:
+                v[pact].remove(name)
+        if pact == act:
+            who.pop(uid, None)
             note = "Отметка снята"
         else:
-            lst.append(name)
-            if name in v.get(other, []):
-                v[other].remove(name)
+            v.setdefault(act, []).append(name)
+            who[uid] = [act, name]
             note = "Отмечено: " + VOTE_LABELS[act]
     else:
         note = "Эта кнопка больше не используется"
@@ -851,6 +1014,8 @@ def reminders(st, cfg, tg):
     for tid, s in st.get("sent", {}).items():
         if cfg.get("only_home") and not s.get("home"):
             continue
+        if s.get("silent") or not s.get("mid"):
+            continue  # в группу не присылался — и напоминать не о чем
         if s.get("reminded") or s.get("final") or s.get("st") not in ACTIVE_STATUSES:
             continue
         end = parse_dt(s.get("end"))
@@ -1031,11 +1196,15 @@ def parse_ua_date(s):
     if not mon:
         return None
     now = datetime.now(KYIV)
-    year = now.year + (1 if mon < now.month - 1 else 0)
-    try:
-        return datetime(year, mon, int(m.group(1)), int(m.group(3)), int(m.group(4)), tzinfo=KYIV)
-    except ValueError:
-        return None
+    best = None
+    for year in (now.year - 1, now.year, now.year + 1):  # год, при котором дата ближе всего к сегодня
+        try:
+            dt = datetime(year, mon, int(m.group(1)), int(m.group(3)), int(m.group(4)), tzinfo=KYIV)
+        except ValueError:
+            continue
+        if best is None or abs(dt - now) < abs(best - now):
+            best = dt
+    return best
 
 
 def match_commercial(t, cfg):
@@ -1390,11 +1559,11 @@ def estimate_lines(e, t=None, cfg=None):
     sub += "</i>"
     out = [line, sub]
     if t is not None:
-        amount, cur, _ = tender_value(t)
-        if amount:
-            b = to_uah(amount, cur) / usd
+        net = budget_net_uah(t)
+        if net:
+            b = net / usd
             pct = b / e["total"] * 100 if e["total"] else 0
-            out.append(f"{'✅' if pct >= 100 else '⚠️'} Бюджет ≈ {b:,.0f} $ — {pct:.0f}% от оценки".replace(",", " "))
+            out.append(f"{'✅' if pct >= 100 else '⚠️'} Бюджет без НДС ≈ {b:,.0f} $ — {pct:.0f}% от оценки".replace(",", " "))
     return out
 
 
@@ -1420,8 +1589,8 @@ def supply_calc(t, cfg):
     base = cost + deliv
     profit_need = max(base * pc.get("margin_pct", 10) / 100, pc.get("min_profit_usd", 800))
     min_sell = base + profit_need
-    amount, cur, _ = tender_value(t)
-    budget = (to_uah(amount, cur) / RATES["USD"]) if amount else None
+    net = budget_net_uah(t)
+    budget = net / RATES["USD"] if net else None  # без НДС, как и прайс
     if budget:
         ok = budget >= min_sell
         why = "" if ok else f"бюджет {budget:.0f} $ меньше нужных {min_sell:.0f} $"
@@ -1444,10 +1613,10 @@ def calc_lines(c, cfg):
                f"(маржа ≥{pc.get('margin_pct', 10):g}%, прибыль ≥{pc.get('min_profit_usd', 800):g} $)")
     if c["budget"]:
         pr = c["budget"] - c["base"]
-        out.append(f"📈 Бюджет заказчика {c['budget']:,.0f} $ → прибыль до {pr:,.0f} $ ({pr / c['base'] * 100:.0f}%)")
+        out.append(f"📈 Бюджет заказчика без НДС {c['budget']:,.0f} $ → прибыль до {pr:,.0f} $ ({pr / c['base'] * 100:.0f}%)")
     if c["missing"]:
         out.append("⚠️ Нет в прайсе, посчитать отдельно: " + esc(short("; ".join(c["missing"]), 200)))
-    out.append(f"ℹ️ Курс НБУ {usd:.2f}; НДС не учитывался — сверьте, с НДС ли цены в прайсе и в тендере")
+    out.append(f"ℹ️ Курс НБУ {usd:.2f}; из бюджета вычтен НДС 20% (если в тендере не указано, что он без НДС) — прайс сравнивается без НДС")
     return [re.sub(r"(\d),(?=\d{3}\b)", r"\1 ", l) for l in out]
 
 
@@ -1696,47 +1865,96 @@ def queue_digest(st, cfg, t, src, url, deadline):
         "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg)})
 
 
+DIGEST_KEEP_DAYS = 7  # тендеры из рассылок без срока держим в сводке не дольше недели
+
+
+def _digest_alive(x, now):
+    if x.get("end"):
+        end = parse_dt(x["end"])
+        return end is None or end > now
+    x.setdefault("at", now_ts())  # записи до 12.2026 без отметки времени — отсчёт с сегодняшнего дня
+    return now_ts() - x["at"] < DIGEST_KEEP_DAYS * 86400
+
+
+def _digest_line(i, x):
+    end = parse_dt(x["end"]) if x.get("end") else None
+    kind = re.sub(r"</?b>", "", WORK_KIND.get(x.get("kind") or "", "")).split(",")[0]
+    return (f"\n{i}. {(x.get('cat') or '📄').split()[0]} <a href=\"{esc_attr(x.get('url'))}\">{esc(to_ru(x.get('title')))}</a>\n"
+            + (f"    {kind}\n" if kind else "")
+            + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
+            + f"    📍 {esc(to_ru(x.get('where') or 'область не указана'))}\n"
+            + f"    💰 Бюджет: {esc(x.get('budget') or 'не указан')}"
+            + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "")
+            + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n   ") + f" · {esc(x.get('src'))}\n")
+
+
 def send_digest(st, cfg, tg, force=False):
     """Раз в день (digest.hour по Киеву) — одно сообщение со списком тендеров других областей."""
     dg = st.setdefault("digest", {})
-    q = [x for x in dg.get("queue", []) if not x.get("end") or parse_dt(x["end"]) > datetime.now(timezone.utc)]
+    nowu = datetime.now(timezone.utc)
+    q = [x for x in dg.get("queue", []) if _digest_alive(x, nowu)]
+    dg["queue"] = q
     now = datetime.now(KYIV)
     today = now.strftime("%Y-%m-%d")
     if not q:
-        dg["queue"] = []
         return
     if not force and (dg.get("last") == today or now.hour < (cfg.get("digest") or {}).get("hour", 9)):
         return
-    q.sort(key=lambda x: (x["cat"][:2] not in ("☀️", "🔋"), x.get("end") or "9"))
-    head = f"🗂 <b>Тендеры других областей</b> · {len(q)}\n<i>Одесская область приходит сразу отдельными карточками</i>\n"
-    chunks, cur = [], head
+    q.sort(key=lambda x: ((x.get("cat") or "")[:2] not in ("☀️", "🔋"), x.get("end") or "9"))
+    total = len(q)
+    head = f"🗂 <b>Тендеры других областей</b> · {total}\n<i>Одесская область приходит сразу отдельными карточками</i>\n"
+    chunks, cur, items = [], head, []
     for i, x in enumerate(q, 1):
-        end = parse_dt(x["end"]) if x.get("end") else None
-        kind = re.sub(r"</?b>", "", WORK_KIND.get(x.get("kind") or "", "")).split(",")[0]
-        line = (f"\n{i}. {x['cat'].split()[0]} <a href=\"{esc(x['url'])}\">{esc(to_ru(x['title']))}</a>\n"
-                + (f"    {kind}\n" if kind else "")
-                + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
-                + f"    📍 {esc(to_ru(x['where']))}\n"
-                + f"    💰 Бюджет: {x['budget'] or 'не указан'}"
-                + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "")
-                + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n   ") + f" · {esc(x['src'])}\n")
-        if len(cur) + len(line) > 3900:
-            chunks.append(cur)
-            cur = ""
+        line = _digest_line(i, x)
+        if items and len(cur) + len(line) > TG_LIMIT:
+            chunks.append((cur, items))
+            cur, items = "", []
         cur += line
-    chunks.append(cur)
-    for c in chunks:
-        if tg.send(c) is None and not tg.dry:
-            return  # повторим при следующей проверке
+        items.append(x)
+    chunks.append((cur, items))
+    for text, part in chunks:
+        if tg.send(text) is None and not tg.dry:
+            # уже отправленные части из очереди убраны — при повторе они не придут второй раз
+            log(f"Сводка других областей: отправлено {total - len(dg['queue'])} из {total}, остальное позже")
+            return
+        dg["queue"] = [x for x in dg["queue"] if not any(x is y for y in part)]
+        checkpoint(st, every=0)
     dg["queue"], dg["last"] = [], today
-    log(f"Сводка других областей: {len(q)}")
+    log(f"Сводка других областей: {total}")
+
+
+def item_failed(st, key):
+    """Ошибка на одном тендере площадки. True — 3 раза подряд: пропускаем его, чтобы не застрять навсегда."""
+    f = st.setdefault("comm_fail", {})
+    f[key] = f.get(key, 0) + 1
+    log("Тендер", key, "ошибка", f[key], traceback.format_exc()[-600:])
+    if f[key] >= 3:
+        f.pop(key, None)
+        log("Тендер", key, "пропущен после 3 ошибок")
+        return True
+    return False
 
 
 def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
+    """True — отправлено/в сводку, False — не подходит или уже было, None — повторить в следующий раз."""
     if key in st.get("comm_sent", {}):
         return False  # уже присылали
     if deadline and deadline < datetime.now(timezone.utc):
         return False
+    if out_of_time():
+        return None  # время запуска вышло — продолжим в следующую проверку
+    try:
+        r = _send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident)
+    except Exception:
+        # один «битый» тендер не должен ломать всю площадку: 3 попытки, потом пропускаем
+        return False if item_failed(st, key) else None
+    st.get("comm_fail", {}).pop(key, None)
+    if r:
+        checkpoint(st)
+    return r
+
+
+def _send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
     text, home = commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident)
     if text is None:
         return False
@@ -1748,7 +1966,7 @@ def send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
                                               "home": False, "url": url, "src": src,
                                               "end": deadline.isoformat() if deadline else None}
         return True
-    mid = tg.send(text, vote_keyboard({}, url, "c" + key[:16]))
+    mid = tg.send(text, vote_keyboard({}, url, cb_key(key)))
     if mid is None and not tg.dry:
         return None  # повторим в следующий раз
     st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 300), "at": now_ts(),
@@ -1764,6 +1982,8 @@ def smarttender_scan(st, cfg, tg):
     today = int(now_ts() // 86400)
     found = pages = 0
     for page in range(1, 60):
+        if out_of_time():
+            break
         body = {"searchParam": {"Page": page, "TradeSegment": 1, "TenderMode": 1, "ParticipationStatus": 1,
                                 "AddressSearchTypes": [1]}}
         data = json.loads(http("https://smarttender.biz/CommercialTrades/GetTenders/", data=body,
@@ -1774,6 +1994,9 @@ def smarttender_scan(st, cfg, tg):
             key = "st" + str(x.get("Id"))
             if key in seen:
                 continue
+            if x.get("Number") and "st" + str(x.get("Number")) in st.get("comm_sent", {}):
+                seen[key] = today  # уже пришёл из письма SmartTender (там ключ по номеру торгов)
+                continue
             org = x.get("Organizer") or {}
             cls = x.get("Classification") or {}
             amount = ((x.get("InitialRate") or {}).get("Amount")) or None
@@ -1783,7 +2006,7 @@ def smarttender_scan(st, cfg, tg):
                  "items": [{"description": x.get("Subject"), "classification": {"id": cls.get("Code") or ""}}]}
             end = None
             try:
-                end = datetime.fromisoformat((x.get("TenderingPeriod") or {}).get("DateEnd")).replace(tzinfo=KYIV)
+                end = with_kyiv(datetime.fromisoformat((x.get("TenderingPeriod") or {}).get("DateEnd")))
             except Exception:
                 pass
             url = f"https://smarttender.biz/komertsiyni-torgy/{x.get('Id')}/"
@@ -1877,6 +2100,8 @@ def zakupivli_scan(st, cfg, tg):
     maxp = (cfg.get("commercial") or {}).get("zakupivli_max_pages", 12)
     found = pages = 0
     for page in range(1, maxp + 1):
+        if out_of_time():
+            break
         raw = http(f"https://zakupivli.pro/commercial/tenders?p={page}", headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
         rows = zakupivli_parse_list(raw)
         pages += 1
@@ -1890,11 +2115,15 @@ def zakupivli_scan(st, cfg, tg):
             if not text_hits(pre, cfg):
                 seen[r["id"]] = today  # по названию не наше — детали не грузим
                 continue
+            if out_of_time():
+                break
             try:
                 d = zakupivli_parse_detail(http(r["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+                t = zk_tender(r, d, cfg)
             except Exception:
+                if item_failed(st, "zk" + r["id"]):
+                    seen[r["id"]] = today
                 continue
-            t = zk_tender(r, d, cfg)
             res = send_commercial(st, cfg, tg, "zk" + r["id"], t, "Zakupivli.Pro", r["url"], r["end"],
                                   ["🆓 Участие бесплатное"], r["id"])
             if res is None:
@@ -2033,6 +2262,8 @@ def etender_scan(st, cfg, tg):
     maxp = (cfg.get("commercial") or {}).get("etender_max_pages", 6)
     found = pages = 0
     for page in range(1, maxp + 1):
+        if out_of_time():
+            break
         body = {"page": page, "pageSize": 50, "orderColumn": "", "orderDirection": "desc", "tenderGroup": 0,
                 "searchFilter": {"searchIdentifier": None, "statuses": [], "procType": [0, 1, 2, 4, 7],
                                  "isConditionalAgreement": False, "searchFilterCpvs": None, "edrpouOfCustomers": [],
@@ -2055,11 +2286,15 @@ def etender_scan(st, cfg, tg):
             if not text_hits({"title": x.get("title"), "items": [], "procuringEntity": {}}, cfg):
                 seen[tid] = today
                 continue
+            if out_of_time():
+                break
             try:
                 d = etender_get(tid)
+                t = et_tender(x, d)
             except Exception:
+                if item_failed(st, "et" + tid):
+                    seen[tid] = today
                 continue
-            t = et_tender(x, d)
             url = f"https://biz.e-tender.ua/v2/tender-details/info?id={tid}"
             res = send_commercial(st, cfg, tg, "et" + tid, t, "E-Tender", url, end,
                                   ["🆓 Участие бесплатное" if not x.get("isPaidParticipation") else "💳 Участие платное"],
@@ -2087,46 +2322,59 @@ def contracts_finder_scan(st, cfg, tg):
            + urllib.parse.urlencode({"publishedFrom": since, "stages": "tender", "limit": 100, "keyword": "Ukraine"}))
     started = datetime.now(timezone.utc) - timedelta(hours=2)
     found = pages = 0
-    while url and pages < 10:
+    complete = True  # «since» двигаем, только если все страницы разобраны и ничего не отложено
+    while url:
+        if pages >= 10 or out_of_time():
+            complete = False
+            break
         data = http_json(url, timeout=60)
         pages += 1
         for rel in data.get("releases") or []:
             ocid = rel.get("ocid") or rel.get("id")
             if not ocid or ocid in seen:
                 continue
-            tdr = rel.get("tender") or {}
-            blob = json.dumps(tdr, ensure_ascii=False)
-            if not re.search(r"ukrain|україн", blob, re.I):
-                seen[ocid] = today
-                continue
-            end = parse_dt((tdr.get("tenderPeriod") or {}).get("endDate"))
-            amount = (tdr.get("value") or {}).get("amount")
-            cur = (tdr.get("value") or {}).get("currency") or "GBP"
-            items = [{"description": i.get("description") or tdr.get("title"),
-                      "classification": {"id": ((i.get("classification") or {}).get("id") or "")
-                                         if re.match(r"\d{8}", str((i.get("classification") or {}).get("id") or "")) else ""}}
-                     for i in (tdr.get("items") or [])] or [{"description": tdr.get("title"), "classification": {"id": ""}}]
-            region = "Україна"
-            m = re.search(r"(Odesa|Odessa|Одес\w*)[^\"]{0,40}", blob, re.I)
-            if m:
-                region = "Одеська область (" + m.group(0)[:40] + ")"
-            t = {"title": tdr.get("title"), "description": short(tdr.get("description"), 1500), "procurementMethodType": "commercial",
-                 "value": {"amount": amount if (amount or 0) > 1 else None, "currency": cur},
-                 "procuringEntity": {"name": (rel.get("buyer") or {}).get("name"), "address": {"region": region}},
-                 "items": items}
-            nid = ocid.split("-", 2)[-1] if ocid.startswith("ocds-") else ocid
-            link = f"https://www.contractsfinder.service.gov.uk/Notice/{nid}"
-            res = send_commercial(st, cfg, tg, "cf" + nid.replace("-", ""), t, "Contracts Finder (донорская программа)", link, end,
-                                  ["🌍 Закупка донорской программы для Украины; документация обычно на английском"], ocid)
+            try:
+                res = _cf_release(st, cfg, tg, rel, ocid)
+            except Exception:
+                res = False if item_failed(st, "cf" + ocid) else None
             if res is None:
+                complete = False
                 continue
             seen[ocid] = today
             found += bool(res)
         url = ((data.get("links") or {}).get("next"))
         time.sleep(1)
-    cc["since"] = started.strftime("%Y-%m-%dT%H:%M:%S")
+    if complete:
+        cc["since"] = started.strftime("%Y-%m-%dT%H:%M:%S")
     cc["seen"] = {k: d for k, d in seen.items() if today - d <= 120}
-    log(f"Contracts Finder: страниц {pages}, найдено {found}")
+    log(f"Contracts Finder: страниц {pages}, найдено {found}" + ("" if complete else " (продолжим в следующий раз)"))
+
+
+def _cf_release(st, cfg, tg, rel, ocid):
+    """Одна закупка Contracts Finder: True/False как у send_commercial, None — повторить."""
+    tdr = rel.get("tender") or {}
+    blob = json.dumps(tdr, ensure_ascii=False)
+    if not re.search(r"ukrain|україн", blob, re.I):
+        return False
+    end = parse_dt((tdr.get("tenderPeriod") or {}).get("endDate"))
+    amount = (tdr.get("value") or {}).get("amount")
+    cur = (tdr.get("value") or {}).get("currency") or "GBP"
+    items = [{"description": i.get("description") or tdr.get("title"),
+              "classification": {"id": ((i.get("classification") or {}).get("id") or "")
+                                 if re.match(r"\d{8}", str((i.get("classification") or {}).get("id") or "")) else ""}}
+             for i in (tdr.get("items") or [])] or [{"description": tdr.get("title"), "classification": {"id": ""}}]
+    region = "Україна"
+    m = re.search(r"(Odesa|Odessa|Одес\w*)[^\"]{0,40}", blob, re.I)
+    if m:
+        region = "Одеська область (" + m.group(0)[:40] + ")"
+    t = {"title": tdr.get("title"), "description": short(tdr.get("description"), 1500), "procurementMethodType": "commercial",
+         "value": {"amount": amount if (amount or 0) > 1 else None, "currency": cur},
+         "procuringEntity": {"name": (rel.get("buyer") or {}).get("name"), "address": {"region": region}},
+         "items": items}
+    nid = ocid.split("-", 2)[-1] if ocid.startswith("ocds-") else ocid
+    link = f"https://www.contractsfinder.service.gov.uk/Notice/{nid}"
+    return send_commercial(st, cfg, tg, "cf" + nid.replace("-", ""), t, "Contracts Finder (донорская программа)", link, end,
+                           ["🌍 Закупка донорской программы для Украины; документация обычно на английском"], ocid)
 
 
 UNDP_HINT = re.compile(r"solar|photovolt|\bpv\b|inverter|batter|energy|power|electric|generat|\bups\b|storage|"
@@ -2142,7 +2390,7 @@ def _undp_cells(block):
 
 
 def _undp_deadline(s):
-    """'15-Dec-26 10:00 AM (New York time)' -> UTC (Нью-Йорк считаем UTC-5)."""
+    """'15-Dec-26 10:00 AM (New York time)' -> UTC (летом в Нью-Йорке UTC-4, зимой UTC-5)."""
     m = re.match(r"(\d{1,2}-[A-Za-z]{3}-\d{2})\s+(\d{1,2}:\d{2}\s*[AP]M)", s or "")
     if not m:
         return None
@@ -2150,7 +2398,7 @@ def _undp_deadline(s):
         dt = datetime.strptime(m.group(1) + " " + m.group(2).replace(" ", ""), "%d-%b-%y %I:%M%p")
     except ValueError:
         return None
-    return (dt + timedelta(hours=5)).replace(tzinfo=timezone.utc)
+    return dt.replace(tzinfo=NEW_YORK).astimezone(timezone.utc)
 
 
 def undp_scan(st, cfg, tg):
@@ -2166,45 +2414,56 @@ def undp_scan(st, cfg, tg):
         nid, block = m.group(1), m.group(2)
         if nid in seen:
             continue
-        c = _undp_cells(block)
-        if "UKR" not in (c.get("undp office/country") or "").upper():
-            continue
-        total += 1
-        title = c.get("title") or ""
-        if not UNDP_HINT.search(title):
-            seen[nid] = today
-            continue
-        end = _undp_deadline(c.get("deadline"))
-        if end and end < datetime.now(timezone.utc):
-            seen[nid] = today
-            continue
-        url = base + "view_negotiation.cfm?nego_id=" + nid
-        desc = ""
+        if out_of_time():
+            break
         try:
-            d = http(url, headers={"Accept": "text/html"}, timeout=60).decode("utf-8", "replace")
-            i = d.find("Introduction")
-            if i >= 0:
-                desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", d[i:i + 6000]))).strip()
+            res = _undp_item(st, cfg, tg, base, nid, block)
         except Exception:
-            pass
-        region = "Україна"
-        mo = re.search(r"Odesa|Odessa|Одес\w*", title + " " + desc, re.I)
-        if mo:
-            region = "Одеська область"
-        t = {"title": title, "description": short(desc, 1500), "procurementMethodType": "commercial",
-             "value": {"amount": None, "currency": "USD"},
-             "procuringEntity": {"name": "ПРООН (UNDP) в Україні", "address": {"region": region}},
-             "items": [{"description": title, "classification": {"id": ""}}]}
-        res = send_commercial(st, cfg, tg, "un" + nid, t, "UNDP Україна (донорская программа)", url, end,
-                              ["🌍 Тендер ПРООН; подача через портал UNDP Quantum (регистрация бесплатная), документация на английском",
-                               f"📋 {esc(c.get('process') or '')}"], c.get("ref no") or nid)
+            res = False if item_failed(st, "un" + nid) else None
+        if res == "other":
+            continue  # не Украина
+        total += 1
         if res is None:
             continue
         seen[nid] = today
         found += bool(res)
-        time.sleep(1)
+        if res:
+            time.sleep(1)
     cc["seen"] = {k: v for k, v in seen.items() if today - v <= 120}
     log(f"UNDP: новых по Украине {total}, найдено {found}")
+
+
+def _undp_item(st, cfg, tg, base, nid, block):
+    """Одно объявление UNDP: "other" — не Украина, иначе как send_commercial."""
+    c = _undp_cells(block)
+    if "UKR" not in (c.get("undp office/country") or "").upper():
+        return "other"
+    title = c.get("title") or ""
+    if not UNDP_HINT.search(title):
+        return False
+    end = _undp_deadline(c.get("deadline"))
+    if end and end < datetime.now(timezone.utc):
+        return False
+    url = base + "view_negotiation.cfm?nego_id=" + nid
+    desc = ""
+    try:
+        d = http(url, headers={"Accept": "text/html"}, timeout=60).decode("utf-8", "replace")
+        i = d.find("Introduction")
+        if i >= 0:
+            desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", d[i:i + 6000]))).strip()
+    except Exception:
+        pass
+    region = "Україна"
+    mo = re.search(r"Odesa|Odessa|Одес\w*", title + " " + desc, re.I)
+    if mo:
+        region = "Одеська область"
+    t = {"title": title, "description": short(desc, 1500), "procurementMethodType": "commercial",
+         "value": {"amount": None, "currency": "USD"},
+         "procuringEntity": {"name": "ПРООН (UNDP) в Україні", "address": {"region": region}},
+         "items": [{"description": title, "classification": {"id": ""}}]}
+    return send_commercial(st, cfg, tg, "un" + nid, t, "UNDP Україна (донорская программа)", url, end,
+                           ["🌍 Тендер ПРООН; подача через портал UNDP Quantum (регистрация бесплатная), документация на английском",
+                            f"📋 {esc(c.get('process') or '')}"], c.get("ref no") or nid)
 
 
 # ---------------------------------------------------------------- итоги коммерческих и донорских тендеров
@@ -2458,7 +2717,7 @@ def _st_dt(s):
     if not m:
         return None
     d, mo, y, h, mi = map(int, m.groups())
-    return datetime(y, mo, d, h, mi, tzinfo=timezone(timedelta(hours=2))).astimezone(timezone.utc)
+    return datetime(y, mo, d, h, mi, tzinfo=KYIV).astimezone(timezone.utc)  # летом Киев UTC+3
 
 
 def smarttender_mail(subject, text, links):
@@ -2555,6 +2814,69 @@ def mail_items(subject, text, links, cfg):
     return items
 
 
+def _mail_one(st, cfg, tg, raw):
+    """Одно письмо. "ok" — разобрано целиком, "retry" — повторить при следующей проверке."""
+    sent = 0
+    msg = email.message_from_bytes(raw)
+    subject = _decode_header(msg.get("Subject"))
+    sender = email.utils.parseaddr(msg.get("From") or "")[1]
+    domain = sender.split("@")[-1].lower()
+    text, links = _mail_text(msg)
+    if "smarttender" in domain:
+        retry = False
+        for it in smarttender_mail(subject, text, links):
+            key = "st" + it["num"]
+            if it["gov"] or key in st.get("comm_sent", {}):
+                continue  # госзакупки Prozorro не присылаем
+            if any(r.get("tid") == f"SmartTender №{it['num']}" for r in st.get("comm_sent", {}).values()):
+                continue  # уже пришёл с сайта SmartTender (там ключ по Id)
+            url = it["url"] or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
+            res = send_commercial(st, cfg, tg, key, it["t"], "SmartTender", url, it["end"], it["extra"], "№" + it["num"])
+            if res is None:
+                retry = True
+                break
+            sent += bool(res)
+        return ("retry" if retry else "ok"), sent
+    for title, frag, link in mail_items(subject, text, links, cfg)[:8]:
+        t = {"title": title, "description": frag, "procurementMethodType": "commercial", "value": {},
+             "procuringEntity": {"name": "", "address": {"region": "одес" if re.search(r"одес|odes", frag, re.I) else ""}},
+             "items": [{"description": title, "classification": {"id": ""}}]}
+        key = "ml" + hashlib.sha1((title + domain).encode()).hexdigest()[:20]
+        if key in st.get("comm_sent", {}):
+            continue
+        ok, reasons, home, uah, why = match_commercial(t, cfg)
+        if not ok:
+            continue
+        cat, main = tender_category(t, cfg)
+        place = find_place([("письмо", frag)])[0]
+        if place and not home and any(w in place.lower() for w in cfg["home_region_words"]):
+            home = True
+        lines = [f"📧 <b>Тендер из рассылки</b> · {esc(domain)}",
+                 f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b>" + (" · Одесская область" if home else ""),
+                 WORK_KIND[work_kind(t, cfg)],
+                 "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
+                 (f"🎯 Объект: <b>{esc(place)}</b>" if place else
+                  "🎯 Объект: <b>не указан</b> — ответьте на карточку файлом документации"),
+                 f"✉️ Письмо: {esc(short(subject, 150))}"]
+        url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
+        if not home and (cfg.get("digest") or {}).get("enabled", True):
+            st.setdefault("digest", {}).setdefault("queue", []).append({
+                "cat": cat, "title": short(title, 140), "url": url, "src": "рассылка " + domain,
+                "where": short(place or "область не указана", 90), "end": None, "est": None, "kind": "",
+                "who": None, "budget": None, "at": now_ts()})
+            st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(),
+                                                  "mid": None, "digest": True, "final": True, "cat": cat,
+                                                  "home": False, "url": url, "src": "mail:" + domain}
+            continue
+        mid = tg.send("\n".join(lines), vote_keyboard({}, url, cb_key(key)))
+        if mid is None and not tg.dry:
+            return "retry", sent  # повторим письмо в следующий раз
+        st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(), "mid": mid,
+                                              "cat": cat, "home": home, "url": url, "src": "mail:" + domain}
+        sent += 1
+    return "ok", sent
+
+
 def mail_scan(st, cfg, tg):
     mc = cfg.get("mail") or {}
     user = os.environ.get("MAIL_USER", "").strip()
@@ -2582,70 +2904,28 @@ def mail_scan(st, cfg, tg):
             typ, data = imap.uid("search", None, f"UID {int(ms.get('last_uid', 0)) + 1}:*")
         uids = [int(u) for u in (data[0] or b"").split() if int(u) > int(ms.get("last_uid", 0))]
         sent = 0
+        fails = ms.setdefault("fails_uid", {})
         for uid in sorted(uids)[: mc.get("max_per_run", 30)]:
+            if out_of_time():
+                break
             typ, msgdata = imap.uid("fetch", str(uid), "(BODY.PEEK[])")
             raw = next((p[1] for p in msgdata if isinstance(p, tuple)), None)
-            ms["last_uid"] = uid
-            if not raw:
-                continue
-            msg = email.message_from_bytes(raw)
-            subject = _decode_header(msg.get("Subject"))
-            sender = email.utils.parseaddr(msg.get("From") or "")[1]
-            domain = sender.split("@")[-1].lower()
-            text, links = _mail_text(msg)
-            if "smarttender" in domain:
-                retry = False
-                for it in smarttender_mail(subject, text, links):
-                    key = "st" + it["num"]
-                    if it["gov"] or key in st.get("comm_sent", {}):
-                        continue  # госзакупки Prozorro не присылаем
-                    url = it["url"] or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
-                    res = send_commercial(st, cfg, tg, key, it["t"], "SmartTender", url, it["end"], it["extra"], "№" + it["num"])
-                    if res is None:
-                        retry = True
+            if raw:
+                try:
+                    res, n = _mail_one(st, cfg, tg, raw)
+                except Exception:
+                    # письмо, на котором бот падает: 3 попытки, потом пропускаем, чтобы не застрять навсегда
+                    fails[str(uid)] = fails.get(str(uid), 0) + 1
+                    log("Почта: письмо", uid, "ошибка", fails[str(uid)], traceback.format_exc())
+                    if fails[str(uid)] < 3:
                         break
-                    sent += bool(res)
-                if retry:
-                    ms["last_uid"] = uid - 1
-                    break
-                continue
-            for title, frag, link in mail_items(subject, text, links, cfg)[:8]:
-                t = {"title": title, "description": frag, "procurementMethodType": "commercial", "value": {},
-                     "procuringEntity": {"name": "", "address": {"region": "одес" if re.search(r"одес|odes", frag, re.I) else ""}},
-                     "items": [{"description": title, "classification": {"id": ""}}]}
-                key = "ml" + hashlib.sha1((title + domain).encode()).hexdigest()[:20]
-                if key in st.get("comm_sent", {}):
-                    continue
-                ok, reasons, home, uah, why = match_commercial(t, cfg)
-                if not ok:
-                    continue
-                cat, main = tender_category(t, cfg)
-                place = find_place([("письмо", frag)])[0]
-                if place and not home and any(w in place.lower() for w in cfg["home_region_words"]):
-                    home = True
-                lines = [f"📧 <b>Тендер из рассылки</b> · {esc(domain)}",
-                         f"{'🔥 ' if main and home else ''}<b>{esc(cat)}</b>" + (" · Одесская область" if home else ""),
-                         WORK_KIND[work_kind(t, cfg)],
-                         "", f"<b>{esc(short(title, 300))}</b>", "", esc(short(frag.replace(title, "", 1).strip(" \n.;,"), 700)), "",
-                         (f"🎯 Объект: <b>{esc(place)}</b>" if place else
-                          "🎯 Объект: <b>не указан</b> — ответьте на карточку файлом документации"),
-                         f"✉️ Письмо: {esc(short(subject, 150))}"]
-                url = link or "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f'subject:"{subject[:60]}"')
-                if not home and (cfg.get("digest") or {}).get("enabled", True):
-                    st.setdefault("digest", {}).setdefault("queue", []).append({
-                        "cat": cat, "title": short(title, 140), "url": url, "src": "рассылка " + domain,
-                        "where": short(place or "область не указана", 90), "end": None, "est": None, "kind": ""})
-                    st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(),
-                                                          "mid": None, "digest": True, "final": True, "cat": cat,
-                                                          "home": False, "url": url, "src": "mail:" + domain}
-                    continue
-                mid = tg.send("\n".join(lines), vote_keyboard({}, url, "c" + key[:16]))
-                if mid is None and not tg.dry:
-                    ms["last_uid"] = uid - 1  # повторим письмо в следующий раз
-                    break
-                st.setdefault("comm_sent", {})[key] = {"tid": subject[:60], "title": short(title, 120), "at": now_ts(), "mid": mid,
-                                                      "cat": cat, "home": home, "url": url, "src": "mail:" + domain}
-                sent += 1
+                    res, n = "ok", 0
+                sent += n
+                if res == "retry":
+                    break  # last_uid не двигаем — письмо перечитаем целиком (уже отправленное не повторится)
+            fails.pop(str(uid), None)
+            ms["last_uid"] = uid  # только после того, как письмо разобрано
+            checkpoint(st)
         for k, v in st.get("comm_sent", {}).items():
             # карточки SmartTender, разобранные до 03.12.2026 старым способом (госзакупка и поставка без монтажа)
             if k.startswith("ml") and v.get("mid") and "smarttender" in (v.get("src") or ""):
@@ -2842,13 +3122,24 @@ def status_text(st):
         lag = f"\nЛента Prozorro прочитана до конца: {fmt_dt(datetime.fromtimestamp(pz['caught_up_at'], timezone.utc))}"
     if pz.get("backfill"):
         lag += "\n⏳ Идёт первичная загрузка за прошлые дни"
-    active = sum(1 for s in st.get("sent", {}).values() if not s.get("final") and s.get("st") in ACTIVE_STATUSES
-                 and (parse_dt(s.get("end")) or datetime.max.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc))
+    nowu = datetime.now(timezone.utc)
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    # присланные в группу: Prozorro (без «тихих» госзакупок, которые только читаются) + площадки и рассылки
+    sent = [s for s in st.get("sent", {}).values() if not s.get("silent") and s.get("mid")]
+    comm = [c for c in st.get("comm_sent", {}).values() if not c.get("silent")]
+    active = (sum(1 for s in sent if not s.get("final") and s.get("st") in ACTIVE_STATUSES and (parse_dt(s.get("end")) or far) > nowu)
+              + sum(1 for c in comm if c.get("mid") and not c.get("final") and (parse_dt(c.get("end")) or far) > nowu))
+    t0 = datetime.now(KYIV).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    day = sum(1 for c in comm if c.get("at", 0) >= t0) + stats.get(str(today), 0)
+    week = sum(1 for c in comm if now_ts() - c.get("at", 0) < 7 * 86400) + week
+    digest = len((st.get("digest") or {}).get("queue") or [])
+    queue = f"\nВ очереди на проверку Prozorro: {len(st.get('queue', {}))}" if st.get("queue") else ""
     return (f"📊 <b>Состояние</b>\n"
             f"Последняя проверка: {fmt_dt(datetime.fromtimestamp(st.get('last_run', now_ts()), timezone.utc))}"
-            f"{lag}\nВ очереди на проверку: {len(st.get('queue', {}))}\n"
-            f"Найдено сегодня: {stats.get(str(today), 0)}, за 7 дней: {week}\n"
-            f"Открытых тендеров из присланных: {active}")
+            f"{lag}{queue}\n"
+            f"Найдено сегодня: {day}, за 7 дней: {week} (карточки + сводка других областей)\n"
+            f"Ждут ежедневной сводки: {digest}\n"
+            f"Открытых тендеров из присланных карточками: {active}")
 
 
 # ---------------------------------------------------------------- разбор документации, присланной в группу
@@ -2935,7 +3226,7 @@ def tg_html(text, entities):
     for e in entities or []:
         a, b = e["offset"], e["offset"] + e["length"]
         if e["type"] == "text_link":
-            o, c = f'<a href="{esc(e.get("url", ""))}">', "</a>"
+            o, c = f'<a href="{esc_attr(e.get("url", ""))}">', "</a>"
         elif e["type"] in tags:
             o, c = tags[e["type"]]
         else:
@@ -2980,7 +3271,10 @@ def tg_file(tg, file_id, max_mb=20):
         raise RuntimeError("Telegram не отдал файл (больше 20 МБ?)")
     req = urllib.request.Request(f"https://api.telegram.org/file/bot{tg.token}/{path}", headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read(max_mb * 1024 * 1024 + 1)
+        data = resp.read(max_mb * 1024 * 1024 + 1)
+    if len(data) > max_mb * 1024 * 1024:
+        raise RuntimeError(f"файл больше {max_mb} МБ — прочитать целиком не получится")
+    return data
 
 
 def handle_doc_reply(st, cfg, tg, msg):
@@ -3022,7 +3316,7 @@ def handle_doc_reply(st, cfg, tg, msg):
         # правим карточку на месте: Telegram прислал её текст вместе с ответом (любая площадка)
         card = tg_html(reply.get("text") or "", reply.get("entities"))
         if card:
-            payload = {"chat_id": tg.chat, "message_id": mid, "text": card_with_place(card, place, short(name, 60))[:4090],
+            payload = {"chat_id": tg.chat, "message_id": mid, "text": fit_html(card_with_place(card, place, short(name, 60))),
                        "parse_mode": "HTML", "disable_web_page_preview": True}
             if reply.get("reply_markup"):
                 payload["reply_markup"] = reply["reply_markup"]
@@ -3032,7 +3326,7 @@ def handle_doc_reply(st, cfg, tg, msg):
     body = "\n".join(parts) if parts else "Ключевых условий по словам не нашёл — посмотрите файл вручную."
     if edited:
         body += "\n\n<i>Адрес объекта добавлен в карточку.</i>"
-    tg.send((head + "\n\n" + body)[:4090], reply_to=mid)
+    tg.send(head + "\n\n" + body, reply_to=mid)
     log("Документ в группе:", rec.get("tid"), name, "| объект:", place or "—", "| разделов:", len(parts))
     return True
 
@@ -3144,9 +3438,9 @@ def relocate(st, cfg, tg, arg):
                 log("Обновление карточки: тендер больше не проходит фильтр", rec["tid"])
                 continue
             text += f"\n\n<i>🔄 обновлено {datetime.now(KYIV):%d.%m %H:%M}</i>"
-            r = tg.call("editMessageText", {"chat_id": tg.chat, "message_id": rec["mid"], "text": text[:4090],
+            r = tg.call("editMessageText", {"chat_id": tg.chat, "message_id": rec["mid"], "text": fit_html(text),
                                             "parse_mode": "HTML", "disable_web_page_preview": True,
-                                            "reply_markup": {"inline_keyboard": vote_keyboard(rec, rec["url"], "c" + key[:16])}})
+                                            "reply_markup": {"inline_keyboard": vote_keyboard(rec, rec["url"], cb_key(key))}})
             if r and r.get("ok"):
                 done += 1
                 rec["home"], rec["cat"] = home, tender_category(t, cfg)[0]
@@ -3278,11 +3572,20 @@ def main():
                 print("PROBE", u, "ERR", repr(e))
         return
     start = now_ts()
-    cfg = load_config()
-    st = load_state()
+    RUN["start"] = start
     tg = TG()
-    if st.pop("_corrupt", False):
-        tg.send("⚠️ Память бота тендеров повреждена, начинаю с чистого листа (могут повториться тендеры за последние дни).")
+    cfg = load_config()
+    try:
+        st = load_state()
+    except StateCorrupt as e:
+        log(str(e))
+        tg.send("🆘 Память бота тендеров повреждена — бот остановлен, чтобы не прислать всё заново и не затереть её. "
+                "Проверьте ветку <code>state</code> в репозитории (можно вернуть прошлую версию state.json).")
+        sys.exit(1)
+    RUN["st"], RUN["saved"] = st, now_ts()
+    if CFG_ERRORS:
+        alert_once(st, tg, "cfg-rx", "⚠️ В config.json ошибка в словах для поиска — эти слова пропущены, остальное работает:\n<code>"
+                   + esc("\n".join(CFG_ERRORS)[:800]) + "</code>", 24)
     if not st.get("mig_supply_0312"):
         st["mig_supply_0312"] = True
         for k in ("etf5c9b9f659014cde99e5cb94f95a9fde", "ml056855bab69cefc1dfdb"):

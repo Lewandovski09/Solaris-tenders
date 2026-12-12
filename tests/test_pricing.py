@@ -52,7 +52,7 @@ assert not c["ok"] and "бюджет" in c["why"], c
 c = T.supply_calc(tender("Інвертори 8 кВт", [("інвертор 8 кВт", 30)], amount=45000 * 42), cfg)
 assert c["ok"], c
 text = "\n".join(T.calc_lines(c, cfg))
-assert "Ставить не ниже" in text and "Бюджет заказчика 45 000 $" in text and "33 000 $" in text, text
+assert "Ставить не ниже" in text and "Бюджет заказчика без НДС 37 500 $" in text and "33 000 $" in text, text
 
 # 4. панели по мощности: 600 Вт → берётся ближайшая не слабее (620 Вт, 110 $)
 c = T.supply_calc(tender("Сонячні панелі", [("Сонячна панель 600 Вт", 100)]), cfg)

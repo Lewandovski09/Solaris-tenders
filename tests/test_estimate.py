@@ -44,7 +44,10 @@ assert e and e["kw"] == 6 and e["kwh"] and 13 <= e["kwh"] <= 15, e
 t = {"title": "Монтаж СЕС 30 кВт", "description": "", "value": {"amount": 420000, "currency": "UAH"}}
 lines = T.estimate_lines(T.estimate(t, cfg), t, cfg)
 assert lines[0].startswith("💵 Оценка: <b>≈") and "грн" in lines[0]
-assert lines[2].startswith("⚠️ Бюджет ≈ 10 000 $") and "% от оценки" in lines[2], lines
+# бюджет считается с НДС (не указано иное): 420 000 / 1.2 / 42 = 8 333 $ без НДС
+assert lines[2].startswith("⚠️ Бюджет без НДС ≈ 8 333 $") and "% от оценки" in lines[2], lines
+t2 = dict(t, value={"amount": 420000, "currency": "UAH", "valueAddedTaxIncluded": False})
+assert T.estimate_lines(T.estimate(t2, cfg), t2, cfg)[2].startswith("⚠️ Бюджет без НДС ≈ 10 000 $")
 
 # 5. нечего считать — None
 assert T.estimate({"title": "Послуги з обслуговування", "description": ""}, cfg) is None
