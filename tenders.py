@@ -1507,9 +1507,7 @@ def estimate(t, cfg, text=None):
     ec = cfg.get("estimate") or {}
     if not ec.get("enabled", True):
         return None
-    rows = load_prices(cfg)
-    if not rows:
-        return None
+    rows = load_prices(cfg) or []
     txt = text if text is not None else " \n".join(
         [t.get("title") or "", re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))] + [n for n, _ in (t.get("_positions") or [])]
         + [x[1] for x in (t.get("_texts") or [])])
@@ -1546,6 +1544,9 @@ def estimate(t, cfg, text=None):
                 low = no_gen_inverter(txt.lower())
                 break
     solar = bool(re.search(r"сес\b|сэс|сонячн|солнечн|фотоелектр|фотоэлектр|панел|pv\b|solar", low))
+    if not kw and solar:
+        kw = _panels(txt)[2]  # мощность станции по панелям («8 модулів по 615 Вт» → 4,9 кВт)
+    rough = []  # что посчитано по средним ценам (нет прайса или позиции в нём)
     three = bool(kw and kw > 12) or bool(re.search(r"3\s*-?\s*ф|трифаз|трёхфаз|three.phase", low))
     if kw and not have["inv"]:
         inv = [r for r in rows if "инвертор" in r["group"].lower() and ("3 фаз" in r["group"].lower()) == three
@@ -1554,12 +1555,18 @@ def estimate(t, cfg, text=None):
         if b:
             eq += b[0]
             items.append(f"{b[1]}×{b[2]['name']}")
+        else:
+            eq += kw * ec.get("rough_inverter_usd_per_kw", 150)
+            rough.append(f"инвертор {kw:g} кВт")
     if kwh and not have["bat"]:
         bat = [r for r in rows if "аккумулятор" in r["group"].lower()]
         b = _cheapest_combo(bat, kwh, lambda r: _kwh(r["spec"]))
         if b:
             eq += b[0]
             items.append(f"{b[1]}×{b[2]['name']}")
+        else:
+            eq += kwh * ec.get("rough_battery_usd_per_kwh", 250)
+            rough.append(f"АКБ {kwh:g} кВт·ч")
     if solar and kw and not have["pan"]:
         pans = []
         for r in rows:
@@ -1571,22 +1578,34 @@ def estimate(t, cfg, text=None):
             n = int(-(-kw * 1000 * ec.get("dc_ac_ratio", 1.1) // w))
             eq += n * r["price"]
             items.append(f"{n}×{r['name']}")
+        else:
+            eq += kw * ec.get("dc_ac_ratio", 1.1) * ec.get("rough_panels_usd_per_kw", 140)
+            rough.append(f"панели ≈{kw * ec.get('dc_ac_ratio', 1.1):.1f} кВт")
     if not eq:
         return None
     bos = eq * ec.get("bos_pct", 15) / 100
     work_kw = kw or 0
     install = max(ec.get("install_min_usd", 400), work_kw * ec.get("install_usd_per_kw", 100))
     total = eq + bos + install
-    return {"total": total, "eq": eq, "bos": bos, "install": install, "items": items, "kw": kw, "kwh": kwh}
+    return {"total": total, "eq": eq, "bos": bos, "install": install, "items": items, "kw": kw, "kwh": kwh, "rough": rough}
+
+
+def estimate_why(t):
+    """Почему оценки нет — коротко, для карточки и сводки."""
+    n = len(t.get("_doc_cache") or {})
+    return "мощность и ёмкость не указаны в описании" + (f" и {n} док." if n else "") + " — смотрите ТЗ"
 
 
 def estimate_lines(e, t=None, cfg=None):
     usd = RATES.get("USD") or 42
     line = f"💵 Оценка: <b>≈ {e['total']:,.0f} $</b> (≈ {e['total'] * usd:,.0f} грн)".replace(",", " ")
-    sub = (f"<i>оборудование {e['eq']:,.0f} $ по прайсу Viber + материалы {e['bos']:,.0f} $ + монтаж {e['install']:,.0f} $"
+    src = ("по средним ценам (в прайсе Viber не нашлось)" if e.get("rough") and not e.get("items")
+           else "по прайсу Viber и средним ценам" if e.get("rough") else "по прайсу Viber")
+    sub = (f"<i>оборудование {e['eq']:,.0f} $ {src} + материалы {e['bos']:,.0f} $ + монтаж {e['install']:,.0f} $"
            ).replace(",", " ")
-    if e.get("items"):
-        sub += ": " + esc(", ".join(e["items"][:4]))
+    parts = list(e.get("items") or [])[:4] + [x + " (средняя цена)" for x in e.get("rough") or []]
+    if parts:
+        sub += ": " + esc(", ".join(parts))
     sub += "</i>"
     out = [line, sub]
     if t is not None:
@@ -1854,7 +1873,14 @@ def commercial_message(t, src, url, reasons, home, deadline, extra, cfg):
                      + " адреса нет; ответьте на карточку файлом документации или уточните у заказчика")
     elif not home:
         lines.append("ℹ️ Это адрес компании; где объект — смотрите в документации")
-    lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur) if amount else 'не указана'}")
+    if amount:
+        lines.append(f"💰 Ожидаемая стоимость: {fmt_money(amount, cur)}")
+    elif t.get("_est"):
+        usd = RATES.get("USD") or 42
+        lines.append(f"💰 Ожидаемая стоимость: не указана · <b>оценка бота ≈ {t['_est']:,.0f} $</b> (≈ {t['_est'] * usd:,.0f} грн)"
+                     .replace(",", " "))
+    else:
+        lines.append("💰 Ожидаемая стоимость: не указана · оценить не удалось: " + esc(t.get("_est_why") or estimate_why(t)))
     lines.append(f"⏳ Предложения до: <b>{fmt_dt(deadline)}</b>{days_left(deadline)}")
     lines += extra
     return "\n".join(lines)
@@ -1884,6 +1910,7 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
                 log("Поставка не проходит по прибыли:", short(t.get("title"), 80), "—", c["why"])
                 return None, home
             extra = list(extra) + [""] + calc_lines(c, cfg)
+            t["_est"] = c["min_sell"]
     if not ok:
         return None, home
     try:
@@ -1901,7 +1928,8 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
             extra = list(extra) + estimate_lines(e, t, cfg)
             log(f"Оценка: {short(t.get('title'), 60)} → ≈{e['total']:.0f} $ (обор. {e['eq']:.0f}, кВт {e['kw']}, кВт·ч {e['kwh']})")
         else:
-            log(f"Оценка: {short(t.get('title'), 60)} → нет данных (мощность не указана или нет в прайсе)")
+            t["_est_why"] = estimate_why(t)
+            log(f"Оценка: {short(t.get('title'), 60)} → нет данных (мощность не указана)")
     return commercial_message(t, src, url, reasons, home, deadline, extra, cfg), home
 
 
@@ -1915,6 +1943,7 @@ def queue_digest(st, cfg, t, src, url, deadline):
         "who": to_ru((t.get("procuringEntity") or {}).get("name"), 120) or None,
         "budget": fmt_money(amount, cur) if amount else None,
         "est": round(t["_est"]) if t.get("_est") else None,
+        "est_why": None if t.get("_est") else (t.get("_est_why") or estimate_why(t)),
         "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg)})
 
 
@@ -1937,7 +1966,9 @@ def _digest_line(i, x):
             + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
             + f"    📍 {esc(to_ru(x.get('where') or 'область не указана'))}\n"
             + f"    💰 Бюджет: {esc(x.get('budget') or 'не указан')}"
-            + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est") else "")
+            + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est")
+               else f" · оценить не удалось: {esc(x['est_why'])}" if not x.get("budget") and x.get("est_why")
+               else " · оценки нет: мало данных" if not x.get("budget") else "")
             + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n   ") + f" · {esc(x.get('src'))}\n")
 
 
