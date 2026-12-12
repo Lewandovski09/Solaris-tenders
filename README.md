@@ -148,6 +148,27 @@ GitHub иногда пропускает или задерживает запу�
   `https://api.github.com/repos/<владелец>/<репозиторий>/actions/workflows/tenders.yml/dispatches`,
   заголовки `Authorization: Bearer <токен>`, `Accept: application/vnd.github+json`, тело `{"ref":"main"}`.
 
+## Мгновенные кнопки (необязательно)
+
+Без этого нажатие кнопки «Участвуем / Не участвуем» обрабатывается при следующей проверке (до 15 минут).
+С приёмником на Vercel кнопка сразу отвечает «Голос принят», а карточка обновляется примерно за минуту.
+Пока приёмник не включён режимом `webhook`, всё работает как раньше.
+
+1. GitHub → Settings → Developer settings → Fine-grained tokens → новый токен **только на этот репозиторий**:
+   Contents — Read and write, Actions — Read and write.
+2. Vercel → Add New → Project → импортировать этот репозиторий, **Root Directory = `webhook`**.
+   Environment Variables проекта:
+   - `INBOX_KEY` — любая длинная случайная строка;
+   - `GITHUB_TOKEN` — токен из шага 1;
+   - `TELEGRAM_CHAT_ID` — айди группы (тот же, что в секретах GitHub);
+   - `GITHUB_REPO` — `владелец/репозиторий`, если он отличается от `Lewandovski09/Solaris-tenders`.
+3. GitHub → Settings → Secrets → добавить `INBOX_KEY` с **тем же** значением.
+4. Адрес вида `https://<проект>.vercel.app/api/tg` записать в файл `webhook_url.txt` в корне репозитория.
+5. Actions → tenders → Run workflow → `webhook`. В группе появится «⚡️ Кнопки теперь срабатывают за ~1 минуту».
+
+Выключить: режим `webhook-off` (бот вернётся к обычному чтению сообщений).
+Нажатия хранятся зашифрованными в ветке `inbox`, бот удаляет обработанные сам; в `main` ничего не пишется.
+
 ## Команды в группе
 
 | Команда | Что делает |

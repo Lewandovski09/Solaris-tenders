@@ -9,7 +9,7 @@ on:
         description: "check — проверка, test — тест, help — памятка, status — состояние, setup — меню, refresh — кнопки на старые тендеры, weekly — сводка сейчас"
         default: check
         type: choice
-        options: [check, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where, relocate, setplace, probe]
+        options: [check, cmd, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where, relocate, setplace, probe, webhook, webhook-off]
       arg:
         description: "Для cleanup: id тендеров Prozorro через запятую. Для where: ссылки Zakupivli.Pro или id E-Tender через запятую"
         default: ""
@@ -42,6 +42,12 @@ jobs:
         # при сбое чтения или расшифровки скрипт останавливает запуск: бот не начнёт с пустой памятью
         run: bash scripts/state.sh load
 
+      # Нажатия кнопок от приёмника на Vercel (если он включён режимом webhook). Нет ветки — ничего не делает.
+      - name: Нажатия кнопок (ветка inbox)
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "webhook" ]; then bash scripts/inbox.sh init; fi
+          bash scripts/inbox.sh fetch || echo "::warning::ветка inbox не прочиталась — нажатия обработаются в следующий раз"
+
       - name: Проверка тендеров
         id: run
         timeout-minutes: 16
@@ -49,6 +55,8 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           STATE_DIR: state
+          INBOX_KEY: ${{ secrets.INBOX_KEY }}
+          INBOX_DIR: inbox
           ARG: ${{ github.event.inputs.arg }}
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
@@ -62,7 +70,15 @@ jobs:
       # карточки не должны прийти повторно. Повреждённый файл не сохраняем.
       # Если задан секрет TENDERS_STATE_KEY — память хранится зашифрованной (state.enc).
       - name: Сохранить память бота
-        if: always() && steps.load.outcome == 'success' && steps.run.outcome != 'skipped' && contains(fromJSON('["check","commercial","cleanup","refresh","purge_gov","delete","relocate","setplace"]'), github.event.inputs.mode || 'check')
+        id: save
+        if: always() && steps.load.outcome == 'success' && steps.run.outcome != 'skipped' && contains(fromJSON('["check","cmd","commercial","cleanup","refresh","purge_gov","delete","relocate","setplace","webhook","webhook-off"]'), github.event.inputs.mode || 'check')
         env:
           STATE_KEY: ${{ secrets.TENDERS_STATE_KEY }}
         run: bash scripts/state.sh save
+
+      # обработанные нажатия убираем из ветки inbox только после того, как память (с номером последнего события) сохранена
+      - name: Почистить ветку inbox
+        if: always() && steps.save.outcome == 'success'
+        env:
+          STATE_DIR: state
+        run: bash scripts/inbox.sh prune || echo "::warning::inbox не почистился"

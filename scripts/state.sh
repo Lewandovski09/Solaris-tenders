@@ -68,7 +68,10 @@ mkcommit() {  # $1 — файл с JSON, $2 — сообщение
   else
     blob=$(git hash-object -w "$1"); name=state.json
   fi
-  git commit-tree "$(printf "100644 blob %s\t%s\n" "$blob" "$name" | git mktree)" -m "$2"
+  # webhook/vercel.json с deploymentEnabled:false — чтобы Vercel (приёмник кнопок) не собирал ветки памяти
+  vblob=$(printf '{"git":{"deploymentEnabled":false}}\n' | git hash-object -w --stdin)
+  vtree=$(printf "100644 blob %s\tvercel.json\n" "$vblob" | git mktree)
+  git commit-tree "$(printf "100644 blob %s\t%s\n040000 tree %s\twebhook\n" "$blob" "$name" "$vtree" | git mktree)" -m "$2"
 }
 
 save() {

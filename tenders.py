@@ -9,12 +9,15 @@
 import email
 import email.header
 import email.utils
+import glob
 import hashlib
+import hmac
 import html
 import imaplib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -774,7 +777,7 @@ def handle_vote(st, tg, cq):
     act, key = parts[1], parts[2]
     k, rec = find_by_key(st, key, msg.get("message_id"))
     if not rec:
-        tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Этот тендер бот уже не помнит"})
+        tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Этот тендер бот уже не помнит"}, quiet=True)
         return
     v = rec.setdefault("votes", {})
     note = ""
@@ -3331,15 +3334,63 @@ def handle_doc_reply(st, cfg, tg, msg):
     return True
 
 
+def inbox_dir():
+    return os.environ.get("INBOX_DIR", os.path.join(HERE, "inbox"))
+
+
+def inbox_keys(key):
+    """Ключ шифрования и ключ подписи из INBOX_KEY (так же считает приёмник webhook/api/tg.js)."""
+    return hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(("mac:" + key).encode()).digest()
+
+
+def read_inbox(key):
+    """Нажатия и сообщения, которые приёмник на Vercel положил в ветку inbox (зашифрованы, с подписью).
+    Файл: строка iv (hex), строка base64, строка HMAC-SHA256 (hex) от «iv\nbase64». Чужое или битое — пропускаем."""
+    out, bad = [], 0
+    enc_key, mac_key = inbox_keys(key)
+    for path in sorted(glob.glob(os.path.join(inbox_dir(), "*.txt"))):
+        try:
+            iv, body, mac = (open(path, encoding="utf-8").read().strip().split("\n") + ["", ""])[:3]
+            want = hmac.new(mac_key, (iv.strip() + "\n" + body.strip()).encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(want, mac.strip()):
+                bad += 1
+                continue
+            r = subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-base64", "-A", "-K", enc_key, "-iv", iv.strip()],
+                               input=body.strip().encode(), capture_output=True, timeout=20)
+            if r.returncode:
+                bad += 1
+                continue
+            out.append(json.loads(r.stdout.decode("utf-8")))
+        except Exception:
+            bad += 1
+    if bad:
+        log(f"inbox: не прочитано файлов {bad} (разный INBOX_KEY в Vercel и GitHub?)")
+    return out, bad
+
+
 def handle_commands(st, tg, cfg=None):
     if not tg.token:
         return
     off = st.get("tg_offset", 0)
-    r = tg.call("getUpdates", {"offset": off, "timeout": 0, "allowed_updates": ["message", "callback_query"]})
-    if not r or not r.get("ok"):
-        return
-    for upd in r["result"]:
-        st["tg_offset"] = upd["update_id"] + 1
+    ups = []
+    key = os.environ.get("INBOX_KEY", "")
+    if key:
+        got, bad = read_inbox(key)
+        ups += got
+        if bad:
+            alert_once(st, tg, "inbox-bad", f"⚠️ {bad} нажатий/сообщений боту не расшифровались и пропущены. "
+                       "Почти всегда это разный секрет INBOX_KEY в Vercel и в GitHub — сделайте одинаковым и нажмите Redeploy в Vercel.", 24)
+    if not st.get("tg_webhook"):  # при включённом приёмнике getUpdates у Telegram не работает
+        r = tg.call("getUpdates", {"offset": off, "timeout": 0, "allowed_updates": ["message", "callback_query"]})
+        if r and r.get("ok"):
+            ups += r["result"]
+    seen = set()
+    for upd in sorted(ups, key=lambda u: u.get("update_id", 0)):
+        uid = upd.get("update_id")
+        if not isinstance(uid, int) or uid < off or uid in seen:
+            continue  # уже обработано (файлы inbox удаляются после сохранения памяти)
+        seen.add(uid)
+        st["tg_offset"] = max(st.get("tg_offset", 0), uid + 1)
         if upd.get("callback_query"):
             cq = upd["callback_query"]
             if str(((cq.get("message") or {}).get("chat") or {}).get("id")) == tg.chat:
@@ -3554,6 +3605,29 @@ def purge_gov(st, cfg, tg):
     tg.send(msg)
 
 
+def webhook_mode(st, tg, on):
+    """Включить/выключить приёмник на Vercel (мгновенные кнопки). Адрес — файл webhook_url.txt в корне репозитория."""
+    key = os.environ.get("INBOX_KEY", "")
+    try:
+        url = open(os.path.join(HERE, "webhook_url.txt"), encoding="utf-8").read().strip()
+    except OSError:
+        url = ""
+    if on:
+        if not (url.startswith("https://") and key):
+            tg.send("⚠️ Приёмник не включён: нужен файл <code>webhook_url.txt</code> с адресом и секрет INBOX_KEY (см. README).")
+            return
+        r = tg.call("setWebhook", {"url": url, "secret_token": hashlib.sha256(("tg:" + key).encode()).hexdigest(),
+                                   "allowed_updates": ["message", "callback_query"], "drop_pending_updates": False})
+        st["tg_webhook"] = bool(r and r.get("ok"))
+        tg.send("⚡️ Кнопки теперь срабатывают за ~1 минуту." if st["tg_webhook"] else "⚠️ Telegram не принял адрес приёмника — см. журнал запуска.")
+    else:
+        r = tg.call("deleteWebhook", {"drop_pending_updates": False})
+        st["tg_webhook"] = not (r and r.get("ok"))
+        tg.send("Приёмник выключен, кнопки снова обрабатываются при обычной проверке (до 15 минут)."
+                if not st["tg_webhook"] else "⚠️ Не удалось выключить приёмник — см. журнал запуска.")
+    log("webhook:", st["tg_webhook"])
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -3694,6 +3768,15 @@ def main():
                                                  {"command": "help", "description": "Памятка"}]})
         tg.call("setMyDescription", {"description": "Тендеры на СЭС, панели, инверторы, АКБ и резервное питание для Solaris."})
         tg.send("⚙️ Меню бота обновлено.")
+        return
+
+    if mode == "cmd":  # быстрый запуск от приёмника: только кнопки и команды, без проверки площадок
+        handle_commands(st, tg, cfg)
+        save_state(st)
+        return
+    if mode in ("webhook", "webhook-off"):
+        webhook_mode(st, tg, mode == "webhook")
+        save_state(st)
         return
 
     if mode == "commercial":  # проверить коммерческие площадки сейчас, не дожидаясь часа
