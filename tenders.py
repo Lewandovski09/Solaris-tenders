@@ -1317,10 +1317,24 @@ def _kw(text):
     return float(m.group(1)) if m else None
 
 
+_KWH = r"(\d+(?:[.,]\d+)?)\s*(?:кВт\s*[·*.]?\s*(?:год|ч)|kwh|квтч|квт\*?год)"
+
+
 def _kwh(text):
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:кВт\s*[·*.]?\s*(?:год|ч)|kwh|квтч|квт\*?год)", text, re.I)
+    """Ёмкость АКБ: «загальна ємність 15,36 кВт·год», «3 модулі по 5,12 кВт·год», иначе наибольшее значение
+    (выработка «за рік / на добу» не считается)."""
+    text = text or ""
+    num = lambda x: float(x.replace(",", "."))
+    m = re.search(r"(?i)(?:загальн\w*|сумарн\w*|повн\w*)\s+(?:номінальн\w*\s+|корисн\w*\s+)?(?:ємн\w*|ёмк\w*)[^.\n|]{0,40}?" + _KWH, text)
     if m:
-        return float(m.group(1).replace(",", "."))
+        return num(m.group(1))
+    m = re.search(r"(?i)\b(\d{1,3})\s*(?:шт\.?\s*)?(?:модул\w*|батаре\w*|акумулятор\w*|АКБ)[^.\n|;]{0,60}?\bпо\s+" + _KWH, text)
+    if m:
+        return round(int(m.group(1)) * num(m.group(2)), 2)
+    vals = [num(x.group(1)) for x in re.finditer(_KWH, text, re.I)
+            if not re.match(r"(?i)\s*(?:/|на|за|в)\s*(?:рік|год\b|добу|міс|день|year|day)", text[x.end():x.end() + 12])]
+    if vals:
+        return max(vals)
     v = re.search(r"(\d+(?:[.,]\d+)?)\s*[VВ]\b", text)
     a = re.search(r"(\d+)\s*(?:Ah|А\s*·?\s*г|Ач|А·ч|AH)", text, re.I)
     if v and a:
@@ -1387,10 +1401,18 @@ def _positions(t):
 
 def _inv_kw(text):
     """Мощность инвертора/станции: «10 кВт», «SUN-10K», «6000 Вт» рядом со словом инвертор."""
-    k = _kw(text or "")
+    text = text or ""
+    # сначала мощность рядом со словом «інвертор» или модель SUN-8K: в ТЗ первым часто стоит кВт панелей
+    m = re.search(r"(?i)(?:інвертор|инвертор|inverter)[^.\n|]{0,150}?(\d+(?:[.,]\d+)?)\s*(?:кВт|kw|квт)(?!\s*[·*.]?\s*(?:ч|год|h))", text)
+    if m:
+        return float(m.group(1).replace(",", "."))
+    m = re.search(r"\bSUN-?(\d+(?:\.\d+)?)K", text, re.I)
+    if m:
+        return float(m.group(1))
+    k = _kw(text)
     if k:
         return k
-    m = re.search(r"(?i)(?:інвертор|инвертор|потужн)[^.\n]{0,80}?\b(\d{4,5})\s*(?:Вт|W)\b", text or "")
+    m = re.search(r"(?i)(?:інвертор|инвертор|потужн)[^.\n]{0,80}?\b(\d{4,5})\s*(?:Вт|W)\b", text)
     return int(m.group(1)) / 1000 if m else None
 
 
@@ -1414,10 +1436,15 @@ def _panels(text):
     """Панели из текста: (кол-во шт, мощность одной Вт, всего кВт) — что найдётся."""
     low = text or ""
     n = None
-    m = re.search(r"(?i)(\d{1,4})\s*(?:шт\.?|штук|од\.)?\s*(?:сонячн\w+\s+|фотоелектричн\w+\s+)?(?:панел|модул)", low) or \
-        re.search(r"(?i)(?:панел|модул)\w*[^.\n]{0,80}?(\d{1,4})\s*(?:шт|штук|од\.)", low)
-    if m:
-        n = int(m.group(1))
+    battery = re.compile(r"(?i)кВт\s*[·*.]?\s*год|kwh|LiFePO|акумулят|батаре|АКБ|SE-G|BMS")
+    for m in re.finditer(r"(?i)(\d{1,4})\s*(?:шт\.?|штук|од\.)?\s*(?:[а-яіїєґ'’ʼ-]+\s+){0,3}?(?:фото)?(?:панел|модул)\w*", low):
+        tail = re.split(r"[,;|\n]|\s\d+[.,]?\d*\s*(?:Вт|W)\b", low[m.end():m.end() + 40])[0]
+        if not battery.search(m.group(0) + tail):
+            n = int(m.group(1))
+            break
+    if n is None:
+        m = re.search(r"(?i)(?:панел|фотомодул)\w*[^.\n]{0,80}?(\d{1,4})\s*(?:шт|штук|од\.)", low)
+        n = int(m.group(1)) if m else None
     w = re.search(r"(?i)(?:панел|модул)\w*[^.\n]{0,80}?(\d{3})\s*(?:Вт|W|Wp)\b", low) or \
         re.search(r"(?i)(\d{3})\s*(?:Вт|W|Wp)\b[^.\n]{0,40}?(?:панел|модул)", low)
     w = int(w.group(1)) if w else None
@@ -1434,7 +1461,7 @@ def work_volume(t, cfg, text=None):
     kw, kwh, pans = _inv_kw(t.get("title") or "") or _inv_kw(txt), _kwh(txt), _panels(txt)
     if text is None and not (kw or kwh or pans[0] or pans[2]) and t.get("_docs"):
         cache = t.setdefault("_doc_cache", {})
-        for url in t["_docs"][:5]:
+        for url in t["_docs"][:8]:
             if url not in cache:
                 try:
                     data, name = fetch_doc(url)
@@ -1484,7 +1511,8 @@ def estimate(t, cfg, text=None):
     if not rows:
         return None
     txt = text if text is not None else " \n".join(
-        [t.get("title") or "", re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))] + [n for n, _ in (t.get("_positions") or [])])
+        [t.get("title") or "", re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))] + [n for n, _ in (t.get("_positions") or [])]
+        + [x[1] for x in (t.get("_texts") or [])])
     low = no_gen_inverter(txt.lower())
     items, eq = [], 0.0
     have = {"inv": 0.0, "bat": 0.0, "pan": 0.0}
@@ -1504,7 +1532,7 @@ def estimate(t, cfg, text=None):
     if text is None and not (kw or kwh or eq) and t.get("_docs"):
         # мощности нет в описании — ищем в файлах документации (те же, что для адреса объекта)
         cache = t.setdefault("_doc_cache", {})
-        for url in t["_docs"][:5]:
+        for url in t["_docs"][:8]:
             if url not in cache:
                 try:
                     data, name = fetch_doc(url)
@@ -1660,6 +1688,7 @@ def _sentence_end(text, start=0):
 def _place_cut(text):
     frag = re.sub(r"\s+", " ", text[:_sentence_end(text)])
     frag = re.split(r"\s+[-–—|]\s+(?:R-?)?UA-\d{4}-\d\d-\d\d-|\s+[-–—|]\s+Zakupivli|\s+[-–—|]\s+E-?Tender", frag, flags=re.I)[0]
+    frag = re.split(r"\s+(?:шляхом|з метою|у зв['’ʼ]язку з)\s", frag)[0]
     return re.sub(r"[«»\"“”„]", "", frag).strip(" .;:,–-")
 
 
@@ -1690,8 +1719,29 @@ def find_place(texts):
             if re.search(r"[А-ЯІЇЄҐ]\w+(?:ська|цька|зька)\s+(?:обл\.?|область)", sent) and \
                     re.search(r"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ]|\b(?:місто|село|селище)\s+[А-ЯІЇЄҐ]", sent) and \
                     re.search(r"(?i)об['’ʼ]?єкт|для\b|встановлен|монтаж|поставк|доставк|забезпеч|розташ|громад", sent):
-                return short(sent.strip(), 160), src
+                return short(_addr_span(sent), 160), src
     return None, None
+
+
+_ADDR_START = re.compile(r"[А-ЯІЇЄҐ][\w'’ʼ-]+(?:ська|цька|зька)\s+(?:обл\.?|область)"
+                         r"|\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ]|\b(?:місто|село|селище)\s+[А-ЯІЇЄҐ]")
+_ADDR_STREET = re.compile(r"(?i)\b(?:вул\.?|вулиц[яі]|просп\.?|проспект|пров\.?|провулок|бульв?\.?|бульвар|пл\.|площа|шосе)"
+                          r"\s*[^,;/]{2,40}?,?\s*(?:буд(?:инок|\.)?\s*)?\d+[\w/-]*")
+
+
+def _addr_span(sent):
+    """Из длинного предложения («Закупівля - … Херсонська область, м. Херсон, вул. Українська, 81 / English…»)
+    берёт только адрес: от области или населённого пункта до номера дома."""
+    sent = re.split(r"\s+/\s+", sent)[0]
+    m = _ADDR_START.search(sent)
+    if not m:
+        return sent.strip()
+    rest = sent[m.start():]
+    st = _ADDR_STREET.search(rest)
+    if st and st.start() < 120:
+        return rest[:st.end()].strip(" ,.;:-–—«»\"")
+    rest = re.split(r"\s+[-–—]\s+|[«»\"]|\s+(?:для|шляхом|з метою)\s", rest)[0]
+    return short(rest.strip(" ,.;:-–—"), 120)
 
 
 def _xml_text(z, names):
@@ -2030,7 +2080,7 @@ def zakupivli_parse_list(html_text):
     out = []
     for chunk in html_text.split('<li class="zkb-list__row')[1:]:
         m_id = re.search(r"ID:\s*<span[^>]*>\s*(R-UA-[\w-]+)", chunk)
-        m_t = re.search(r'class="zkb-list__heading[^"]*"\s+href="([^"]+)"[^>]*>\s*<span[^>]*>(.*?)</span>', chunk, re.S)
+        m_t = re.search(r'class="zkb-list__heading[^"]*"\s+href="([^"]+)"[^>]*>(.*?)</a>', chunk, re.S)
         if not (m_id and m_t):
             continue
         m_c = re.search(r'zkb-company-bubble[^>]*aria-label="([^"]*)"', chunk)
@@ -2046,9 +2096,21 @@ def zakupivli_parse_list(html_text):
         if m_p and "–" in m_p.group(1):
             end = parse_ua_date(m_p.group(1).split("–")[-1])
         out.append({"id": m_id.group(1).strip(), "url": html.unescape(m_t.group(1)),
-                    "title": html.unescape(re.sub(r"\s+", " ", m_t.group(2))).strip(),
+                    "title": html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m_t.group(2)))).strip(),
                     "company": html.unescape(m_c.group(1)) if m_c else "", "amount": amount, "end": end})
     return out
+
+
+def doc_rank(name):
+    """Порядок чтения документации: сначала ТЗ и спецификации (там мощность и адрес), служебные бумаги — в конце."""
+    n = (name or "").lower()
+    if re.search(r"\bтз\b|технічн|техзавдан|технич|специфікац|спецификац|опис\w* предмет|кошторис|смет|відомість обсяг|обсяг\w* робіт", n):
+        return 0
+    if re.search(r"конкурсн|тендерн\w* документац|оголошенн|запрошенн|проєкт|проект|рп\b|\bpd\b", n):
+        return 1
+    if re.search(r"кодекс|заява|гарантійн|кваліфікац|договір|договор|довіреніст|анкета|лист\b|форма цінов|згода|антикоруп|санкц", n):
+        return 3
+    return 2
 
 
 def zakupivli_parse_detail(html_text):
@@ -2075,7 +2137,13 @@ def zakupivli_parse_detail(html_text):
                 cpvs.append(m.group(1))
         elif l == "Місце доставки:":
             places.append(nxt)
-    docs = sorted(set(re.findall(r'href="(https://my\.zakupivli\.pro/api/files/[^"]+)"', html_text)))
+    names = {}
+    for u, n in re.findall(r'href="(https://my\.zakupivli\.pro/api/files/[^"]+)"[^>]*>(.*?)</a>', html_text, re.S):
+        n = html.unescape(re.sub(r"<[^>]+>", "", n)).strip()
+        if n and n not in ("Перегляд", "Завантажити"):
+            names.setdefault(u, n)
+    docs = sorted(set(re.findall(r'href="(https://my\.zakupivli\.pro/api/files/[^"]+)"', html_text)),
+                  key=lambda u: (doc_rank(names.get(u, "")), names.get(u, ""), u))
     return {"address": addr, "cpvs": cpvs, "places": places, "positions": positions,
             "text": "\n".join(lines), "docs": docs}
 
