@@ -1437,7 +1437,8 @@ def _panels(text):
     low = text or ""
     n = None
     battery = re.compile(r"(?i)кВт\s*[·*.]?\s*год|kwh|LiFePO|акумулят|батаре|АКБ|SE-G|BMS")
-    for m in re.finditer(r"(?i)(\d{1,4})\s*(?:шт\.?|штук|од\.)?\s*(?:[а-яіїєґ'’ʼ-]+\s+){0,3}?(?:фото)?(?:панел|модул)\w*", low):
+    # число — количество, только если за ним не единица измерения («650 Вт Сонячна панель» — это мощность, не 650 штук)
+    for m in re.finditer(r"(?i)(?<![\w.,-])(\d{1,4})(?!\s*(?:к?Вт|kWp?|Wp?|В|V|А|A|Ah|А·?год|Аг|мм|см|кг|%)(?![а-яіїєґa-z]))\s*(?:шт\.?|штук|од\.)?\s*(?:[а-яіїєґ'’ʼ-]+\s+){0,3}?(?:фото)?(?:панел|модул)\w*", low):
         tail = re.split(r"[,;|\n]|\s\d+[.,]?\d*\s*(?:Вт|W)\b", low[m.end():m.end() + 40])[0]
         if not battery.search(m.group(0) + tail):
             n = int(m.group(1))
@@ -1544,11 +1545,16 @@ def estimate(t, cfg, text=None):
                 low = no_gen_inverter(txt.lower())
                 break
     solar = bool(re.search(r"сес\b|сэс|сонячн|солнечн|фотоелектр|фотоэлектр|панел|pv\b|solar", low))
+    pan_n = pan_w = None
+    only_panels = False
     if not kw and solar:
-        kw = _panels(txt)[2]  # мощность станции по панелям («8 модулів по 615 Вт» → 4,9 кВт)
+        pan_n, pan_w, kw = _panels(txt)  # мощность станции по панелям («8 модулів по 615 Вт» → 4,9 кВт)
+        # закупают только панели штуками (нет инвертора, станции, монтажа) — считаем только сами панели
+        only_panels = bool(kw and pan_n and not re.search(
+            r"інвертор|инвертор|станці|станци|сес\b|сэс|монтаж|встановл|установк|акумулят|аккумулят|акб", low))
     rough = []  # что посчитано по средним ценам (нет прайса или позиции в нём)
     three = bool(kw and kw > 12) or bool(re.search(r"3\s*-?\s*ф|трифаз|трёхфаз|three.phase", low))
-    if kw and not have["inv"]:
+    if kw and not have["inv"] and not only_panels:
         inv = [r for r in rows if "инвертор" in r["group"].lower() and ("3 фаз" in r["group"].lower()) == three
                and "off-grid" not in r["group"].lower()]
         b = _cheapest_combo(inv, kw, lambda r: _kw(r["spec"] + " " + r["name"]))
@@ -1573,16 +1579,26 @@ def estimate(t, cfg, text=None):
             w = re.search(r"(\d{3})\s*Вт", r["spec"])
             if "панел" in r["group"].lower() and w:
                 pans.append((r["price"] / int(w.group(1)), int(w.group(1)), r))
+        ratio = 1 if only_panels else ec.get("dc_ac_ratio", 1.1)
         if pans:
-            _, w, r = min(pans, key=lambda x: x[0])
-            n = int(-(-kw * 1000 * ec.get("dc_ac_ratio", 1.1) // w))
-            eq += n * r["price"]
-            items.append(f"{n}×{r['name']}")
+            per_w, w, r = min(pans, key=lambda x: x[0])
+            if only_panels and pan_w:
+                # заданы штуки и мощность — столько же панелей той же мощности по самой дешёвой цене за Вт
+                n = int(pan_n)
+                eq += n * pan_w * per_w
+                items.append(f"{n}×панель {pan_w} Вт (по цене {r['name']})")
+            else:
+                n = int(-(-kw * 1000 * ratio // w))
+                eq += n * r["price"]
+                items.append(f"{n}×{r['name']}")
         else:
-            eq += kw * ec.get("dc_ac_ratio", 1.1) * ec.get("rough_panels_usd_per_kw", 140)
-            rough.append(f"панели ≈{kw * ec.get('dc_ac_ratio', 1.1):.1f} кВт")
+            eq += kw * ratio * ec.get("rough_panels_usd_per_kw", 140)
+            rough.append(f"панели ≈{kw * ratio:.1f} кВт")
     if not eq:
         return None
+    if only_panels:  # поставка панелей: без материалов и монтажа
+        bos = install = 0
+        return {"total": eq, "eq": eq, "bos": bos, "install": install, "items": items, "kw": kw, "kwh": kwh, "rough": rough}
     bos = eq * ec.get("bos_pct", 15) / 100
     work_kw = kw or 0
     install = max(ec.get("install_min_usd", 400), work_kw * ec.get("install_usd_per_kw", 100))
@@ -1602,7 +1618,7 @@ def estimate_lines(e, t=None, cfg=None):
     src = ("по средним ценам (в прайсе Viber не нашлось)" if e.get("rough") and not e.get("items")
            else "по прайсу Viber и средним ценам" if e.get("rough") else "по прайсу Viber")
     sub = (f"<i>оборудование {e['eq']:,.0f} $ {src} + материалы {e['bos']:,.0f} $ + монтаж {e['install']:,.0f} $"
-           ).replace(",", " ")
+           if e["install"] or e["bos"] else f"<i>только панели {e['eq']:,.0f} $ {src}, без монтажа").replace(",", " ")
     parts = list(e.get("items") or [])[:4] + [x + " (средняя цена)" for x in e.get("rough") or []]
     if parts:
         sub += ": " + esc(", ".join(parts))
@@ -2858,7 +2874,14 @@ def smarttender_mail(subject, text, links):
     num, title = m.group(1), m.group(2)
     org = re.match(r"\[(.+?)\]", subject)
     addr = re.search(r"Адреса:\s*([^\n]+?)(?:\s+МФО|\n|$)", flat)
-    lots = re.findall(r"^\s*\d+\s+(.+?)\s+(\d+\s*(?:штук\w*|шт\.?|компл\w*|послуг\w*|кВт\w*|\w+)?)\s*$", flat, re.M)
+    # одна строка таблицы: «1 Название 24 штуки». Только в пределах строки, и «650 Вт» в конце названия — не количество
+    lots = re.findall(r"^[ \t]*\d+[ \t]+(.+?)[ \t]+(\d+[ \t]*(?:штук\w*|шт\.?|компл\w*|послуг\w*|(?!Вт\b|W\b|В\b|V\b|кВт)\w+)?)[ \t]*$", flat, re.M)
+    if not lots:
+        # таблица лотов разбита по строкам («1» / «Название» / «24 штуки») — склеиваем часть после «К-сть»
+        seg = re.search(r"К-?сть(.+?)(?:Подати комерційну|Перейти до тендеру|Організатор:|$)", flat, re.S)
+        if seg:
+            one = re.sub(r"\s+", " ", seg.group(1))
+            lots = re.findall(r"(?:^|\s)\d{1,3}\s+(.+?)\s+(\d+(?:[.,]\d+)?\s*(?:штук\w*|шт\.?|компл\w*|послуг\w*|од\.?|пар\w*))(?=\s|$)", one)
     lots = [(a.strip(), b.strip()) for a, b in lots if len(a) > 5 and re.search(r"[A-Za-zА-Яа-яІіЇїЄє]{3}", a)][:10]
     positions = [(a, _num(re.match(r"\d+", q).group(0)) if re.match(r"\d+", q) else 1) for a, q in lots]
     # все позиции — оборудование «N штук» → это поставка (монтаж Solaris интересен, чистая поставка — нет)

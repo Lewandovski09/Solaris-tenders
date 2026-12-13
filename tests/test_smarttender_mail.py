@@ -56,3 +56,11 @@ t4 = dict(t, title="Сонячна електростанція 30 кВт для
 assert T.match_commercial(t4, cfg)[0] and T.work_kind(t4, cfg) == "unclear"
 assert "не указано" in T.commercial_message(t4, "E-Tender", "https://x", ["слово"], True, None, [], cfg)
 print("Пометки Поставка / Монтаж / не указано — ОК")
+
+# лоты, разбитые по строкам (13.12.2026, Київмедпрепарат): «1» / название / «24 штуки»
+it = T.smarttender_mail('[АТ "КИЇВМЕДПРЕПАРАТ"] Тендер №34263435 "Сонячна панель Longi LR7-72HYD-650M 650 Вт" Запит на комерційну пропозицію',
+                        "Загальна інформація по тендеру:\n№\nЛот (назва)\nК-сть\n1\nСонячна панель Longi LR7-72HYD-650M 650 Вт\n24 штуки\n"
+                        "Подати комерційну пропозицію до даного тендеру можна лише на майданчику SmartTender.biz", [])[0]
+assert it["t"]["_positions"] == [("Сонячна панель Longi LR7-72HYD-650M 650 Вт", 24)], it["t"]["_positions"]
+assert it["t"]["mainProcurementCategory"] == "goods"
+print("Лоты по строкам — ОК")
