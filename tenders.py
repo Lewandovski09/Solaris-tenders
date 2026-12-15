@@ -2766,12 +2766,14 @@ def commercial_scan(st, cfg, tg):
         except Exception as e:
             s["fails"] = s.get("fails", 0) + 1
             log(name, traceback.format_exc())
-            if s["fails"] >= 3 and not quiet:
+            # Предупреждаем один раз за сбой (на 3-й неудаче подряд), без ежедневных повторов;
+            # когда площадка заработает — одно сообщение «✅ снова работает».
+            if s["fails"] == 3 and not quiet:
                 code = re.search(r"HTTP Error (\d{3})", str(e))
                 why = (f"сайт площадки не отвечает (ошибка {code.group(1)} на их стороне)" if code and code.group(1).startswith("5")
                        else esc(str(e)[:150]))
                 alert_once(st, tg, name + "-down", f"⚠️ {names[name]}: тендеры не загружаются {s['fails']} {plural(s['fails'], 'раз', 'раза', 'раз')} подряд — {why}. "
-                           "Остальные площадки работают; бот сам напишет, когда сайт заработает.", 24)
+                           "Остальные площадки работают; бот сам напишет, когда сайт заработает.", 0)
 
 
 # ---------------------------------------------------------------- тендеры из почтовых рассылок (Gmail)
@@ -3934,7 +3936,7 @@ def main():
         m = st.setdefault("mail", {})
         m["fails"] = m.get("fails", 0) + 1
         log("Почта:", traceback.format_exc())
-        if m["fails"] >= 3:
+        if m["fails"] == 3:  # один раз за сбой
             alert_once(st, tg, "mail-down", "⚠️ Не получается прочитать почту с рассылками тендеров 3 раза подряд.", 24)
     reminders(st, cfg, tg)
     try:
@@ -3961,7 +3963,7 @@ def prozorro_run(st, cfg, tg, start, pz):
     except Exception as e:
         pz["fails"] = pz.get("fails", 0) + 1
         log("Лента Prozorro:", traceback.format_exc())
-        if pz["fails"] >= 3:
+        if pz["fails"] == 3:  # один раз за сбой
             alert_once(st, tg, "prozorro-down", f"⚠️ Prozorro не отвечает {pz['fails']} {plural(pz['fails'], 'проверку', 'проверки', 'проверок')} подряд ({esc(str(e)[:200])}). Пропущенные тендеры подтянутся, когда заработает.", 6)
     try:
         process_queue(st, cfg, tg, start + RUN_BUDGET_SEC)
