@@ -1974,6 +1974,44 @@ def _digest_alive(x, now):
     return now_ts() - x["at"] < DIGEST_KEEP_DAYS * 86400
 
 
+ET_END_KEYS = ("tenderEndDate", "tenderPeriodEnd", "tenderPeriodEndDate", "endDate")
+
+
+def _digest_still_open(x, now):
+    """Перепроверка строки сводки перед отправкой. False — приём на площадке уже закрыт или закупка отменена.
+    Ошибка сети — True: лучше прислать, чем молча потерять тендер."""
+    url = x.get("url") or ""
+    try:
+        if "e-tender.ua" in url:
+            tid = (urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("id") or [""])[0]
+            if not tid:
+                return True
+            d = etender_get(tid)
+            if not d:
+                return True
+            if d.get("isClosed") or d.get("isCanceled") or d.get("isCancelled"):
+                log("Сводка: закрыт на E-Tender, не шлём", tid)
+                return False
+            for k in ET_END_KEYS:
+                end = parse_dt(d.get(k)) if d.get(k) else None
+                if end:
+                    if end < now:
+                        log("Сводка: срок на E-Tender прошёл, не шлём", tid)
+                        return False
+                    x["end"] = end.isoformat()  # срок мог сдвинуться — в сводке покажем актуальный
+                    break
+        elif "zakupivli.pro" in url:
+            page = http(url, headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace")
+            txt = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ",
+                         re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page, flags=re.S))))
+            if re.search(r"Очікувана вартість.{0,80}?(Відмінена|Скасована|Не відбулася|Неуспішна|Завершена)", txt):
+                log("Сводка: закупка на Zakupivli.Pro уже не принимает предложения, не шлём", url)
+                return False
+    except Exception:
+        log("Сводка: не удалось перепроверить", url, traceback.format_exc()[-200:])
+    return True
+
+
 def _digest_line(i, x):
     end = parse_dt(x["end"]) if x.get("end") else None
     kind = re.sub(r"</?b>", "", WORK_KIND.get(x.get("kind") or "", "")).split(",")[0]
@@ -1999,6 +2037,12 @@ def send_digest(st, cfg, tg, force=False):
     if not q:
         return
     if not force and (dg.get("last") == today or now.hour < (cfg.get("digest") or {}).get("hour", 9)):
+        return
+    # перед отправкой — свежий статус на площадке: заказчик мог закрыть приём досрочно или отменить закупку
+    q = [x for x in q if _digest_still_open(x, nowu)]
+    dg["queue"] = q
+    if not q:
+        log("Сводка других областей: все тендеры уже закрыты на площадках")
         return
     q.sort(key=lambda x: ((x.get("cat") or "")[:2] not in ("☀️", "🔋"), x.get("end") or "9"))
     total = len(q)
