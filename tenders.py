@@ -3677,7 +3677,7 @@ def handle_commands(st, tg, cfg=None):
         if cmd == "/id":
             tg.send(f"Айди этого чата: <code>{esc(chat)}</code>", chat=chat)
             continue
-        if chat != tg.chat:
+        if chat != tg.chat or (tg.thread and msg.get("message_thread_id") != tg.thread):  # в других разделах — другие боты
             continue
         if cmd in ("/help", "/start"):
             tg.send(HELP)
