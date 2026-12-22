@@ -61,6 +61,7 @@ jobs:
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_APP_PASSWORD: ${{ secrets.MAIL_APP_PASSWORD }}
           PRICE_SHEET_URL: ${{ secrets.PRICE_SHEET_URL }}
+          CRM_SYNC_KEY: ${{ secrets.CRM_SYNC_KEY }}
           ETENDER_LOGIN: ${{ secrets.ETENDER_LOGIN }}
           ETENDER_PASSWORD: ${{ secrets.ETENDER_PASSWORD }}
           ETENDER_TRY_LOGIN: ${{ github.event.inputs.mode == 'where' && '1' || '' }}

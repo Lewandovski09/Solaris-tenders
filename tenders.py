@@ -824,6 +824,56 @@ def award_summary(t):
     return parts, len(bids)
 
 
+# ---------------------------------------------------------------- CRM
+
+CRM_URL = "https://solaris-crm.pages.dev/api/sync"
+
+
+def crm_docs(st):
+    """Тендеры из памяти бота в том виде, в каком их хранит CRM: {id: данные}. Решения из CRM (pick, dealId) бот не трогает."""
+    out = {}
+    for pref, store in (("t", st.get("sent", {})), ("c", st.get("comm_sent", {}))):
+        for k, r in store.items():
+            if not isinstance(r, dict) or not r.get("title"):
+                continue
+            d = {f: r[f] for f in ("tid", "title", "cat", "end", "uah", "at", "final", "digest", "award") if r.get(f) is not None}
+            d["home"] = bool(r.get("home"))
+            d["src"] = r.get("src") or "prozorro"
+            d["url"] = r.get("url") or (TENDER_URL.format(r.get("tid")) if pref == "t" else "")
+            if r.get("place_manual"):
+                d["place"] = short(str(r["place_manual"]), 200)
+            v = r.get("votes") or {}
+            if v:
+                d["votes"] = {a: list(v.get(a) or []) for a in ("y", "n")}
+            # id как уже записано в CRM: 16 символов ключа, у Zakupivli.Pro — полный (начала совпадают)
+            out[pref + re.sub(r"[^\w.-]", "_", k[:70] if k.startswith("zk") else k[:16])] = d
+    return out
+
+
+def crm_sync(st, limit=150):
+    """Отправляет в CRM только новое и изменившееся. Нет секрета CRM_SYNC_KEY — ничего не делает."""
+    key = os.environ.get("CRM_SYNC_KEY", "").strip()
+    if not key:
+        return 0
+    seen, todo, docs = st.setdefault("crm", {}), [], crm_docs(st)
+    for i, d in docs.items():
+        h = hashlib.sha1(json.dumps(d, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
+        if seen.get(i) != h:
+            todo.append((i, d, h))
+    for n in range(0, min(len(todo), limit), 30):  # у Cloudflare не больше 50 обращений к базе за один запрос
+        part = todo[n:n + 30]
+        r = http_json(CRM_URL, data={"ops": [{"col": "tenders", "id": i, "data": d, "merge": True} for i, d, _ in part]},
+                      headers={"Authorization": "Bearer " + key})
+        if not r.get("ok"):
+            raise RuntimeError("CRM: " + str(r)[:200])
+        seen.update({i: h for i, _, h in part})
+    for i in [x for x in seen if x not in docs]:
+        del seen[i]
+    if todo:
+        log(f"CRM: отправлено {min(len(todo), limit)} из {len(todo)}")
+    return min(len(todo), limit)
+
+
 # ---------------------------------------------------------------- Prozorro
 
 def feed_scan(st, cfg, deadline):
@@ -3994,6 +4044,11 @@ def main():
     handle_commands(st, tg, cfg)
     st["last_run"] = now_ts()
     prune(st)
+    try:
+        crm_sync(st)
+    except Exception as e:  # сбой CRM не мешает боту; не ушло — уйдёт в следующий раз
+        log("CRM:", e)
+        alert_once(st, tg, "crm-sync", f"⚠️ Тендеры не передаются в CRM ({esc(str(e)[:150])}).", 24)
     save_state(st)
     log(f"Готово за {now_ts() - start:.0f} с")
 
