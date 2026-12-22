@@ -306,9 +306,14 @@ def load_config():
 # ---------------------------------------------------------------- Telegram
 
 class TG:
+    thread, err = None, ""
+
     def __init__(self):
         self.token = os.environ.get("TELEGRAM_TOKEN", "").strip()
-        self.chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        # «-100123» — группа, «-100123/3» — раздел № 3 этой группы
+        self.chat, _, th = os.environ.get("TELEGRAM_CHAT_ID", "").strip().partition("/")
+        self.chat, self.thread = self.chat.strip(), int(th) if th.strip().isdigit() else None
+        self.err = ""
         self.dry = not (self.token and self.chat)
         self.sent_now = 0
 
@@ -334,6 +339,7 @@ class TG:
                 if e.code >= 500:
                     time.sleep(3)
                     continue
+                self.err = body[:300]
                 if not quiet and "message is not modified" not in body:
                     log("Telegram", method, e.code, body[:300])
                 return None
@@ -356,19 +362,58 @@ class TG:
                        "disable_web_page_preview": True}
             if buttons and i == 0:
                 payload["reply_markup"] = {"inline_keyboard": buttons}
-            if reply_to or first:
+            if self.thread and (chat or self.chat) == self.chat:
+                payload["message_thread_id"] = self.thread
+            if first or (reply_to and reply_to > 0):  # отрицательный номер — карточка осталась в прежней группе
                 payload["reply_to_message_id"] = first or reply_to
                 payload["allow_sending_without_reply"] = True
             if self.sent_now:
                 time.sleep(TG_GAP_SEC)  # лимит Telegram для групп
             self.sent_now += 1
+            self.err = ""
             r = self.call("sendMessage", payload)
+            if not r and payload.get("message_thread_id") and "thread not found" in self.err:  # раздел удалили — пишем в общий
+                payload.pop("message_thread_id")
+                r = self.call("sendMessage", payload)
             mid = r["result"]["message_id"] if r and r.get("ok") else None
             if i == 0:
                 if mid is None:
                     return None
                 first = mid
         return first
+
+
+def chat_moved(st, tg):
+    """Бота перевели в другую группу. Номера старых карточек там означают чужие сообщения, поэтому помечаем их
+    минусом: обновления придут новым сообщением, а не ответом. В новую группу — список открытых тендеров."""
+    if not tg.token or not tg.chat:
+        return False
+    mark = hashlib.sha1(tg.chat.encode()).hexdigest()[:12]  # память лежит в открытой ветке: айди группы туда не пишем
+    old = st.get("chat")
+    if old == mark:
+        return False
+    if old is None and not tg.thread:
+        st["chat"] = mark
+        return False
+    cards = [v for part in ("sent", "comm_sent", "plans_sent") for v in st.get(part, {}).values() if isinstance(v, dict)]
+    now, rows = datetime.now(timezone.utc), []
+    for v in cards:
+        end = parse_dt(v.get("end"))
+        if v.get("mid") and not v.get("final") and not v.get("silent") and v.get("title") and end and end > now:
+            rows.append((end, v))
+    rows.sort(key=lambda x: x[0])
+    text = "✅ <b>Бот тендеров теперь работает в этом разделе.</b> Новые тендеры будут приходить сюда."
+    if rows:
+        text += f"\n\n<b>Сейчас открыты: {len(rows)}</b>\n" + "\n".join(
+            f"• <a href=\"{esc(v.get('url') or TENDER_URL.format(v.get('tid')))}\">{esc(short(v['title'], 110))}</a> — до {fmt_dt(e)}" for e, v in rows[:30])
+    if tg.send(text) is None:
+        log("Новая группа не приняла сообщение: бот ещё не добавлен?", tg.err)
+        return None
+    for v in cards:
+        if (v.get("mid") or 0) > 0:
+            v["mid"] = -v["mid"]
+    st["chat"] = mark
+    return True
 
 
 def alert_once(st, tg, key, text, every_hours=12):
@@ -3611,7 +3656,7 @@ def handle_commands(st, tg, cfg=None):
         st["tg_offset"] = max(st.get("tg_offset", 0), uid + 1)
         if upd.get("callback_query"):
             cq = upd["callback_query"]
-            if str(((cq.get("message") or {}).get("chat") or {}).get("id")) == tg.chat:
+            if cq.get("message"):  # кнопки есть только под сообщениями самого бота; в прежней группе они тоже работают
                 try:
                     handle_vote(st, tg, cq)
                 except Exception:
@@ -3766,7 +3811,7 @@ def purge(st, cfg, tg):
     keep = {v["mid"] for v in st.get("sent", {}).values() if v.get("mid") and not v.get("final")}
     keep |= {v["mid"] for v in st.get("plans_sent", {}).values() if v.get("mid")}
     keep |= {v["mid"] for v in st.get("comm_sent", {}).values() if v.get("mid")}
-    known = [v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if v.get("mid")]
+    known = [v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if (v.get("mid") or 0) > 0]
     lo = max(1, min(known) - 30) if known else 1
     hi = tg.send(HELP)  # свежая памятка — верхняя граница, её не трогаем
     if not hi:
@@ -3795,7 +3840,7 @@ def purge_gov(st, cfg, tg):
         return
     keep = {v["mid"] for v in st.get("comm_sent", {}).values() if v.get("mid")}
     gov = {v["mid"] for v in list(st.get("sent", {}).values()) + list(st.get("plans_sent", {}).values()) if v.get("mid")}
-    known = list(gov | keep)
+    known = [x for x in gov | keep if x > 0]
     lo = max(1, min(known) - 30) if known else 1
     hi = tg.send(HELP)  # свежая памятка — верхняя граница, её не трогаем
     if not hi:
@@ -4000,6 +4045,9 @@ def main():
     if mode == "commercial":  # проверить коммерческие площадки сейчас, не дожидаясь часа
         st.setdefault("commercial", {})["last"] = 0
     handle_commands(st, tg, cfg)
+    if chat_moved(st, tg) is None:  # в новой группе бота ещё нет: тендеры не читаем, чтобы они не потерялись
+        save_state(st)
+        return
     if tg.token and not tg.chat:
         # айди группы ещё не задан: только отвечаем на /id, тендеры не трогаем, чтобы не «потерять» их
         log("TELEGRAM_CHAT_ID не задан — напишите /id в группе и добавьте айди в секреты")
