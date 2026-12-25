@@ -925,7 +925,7 @@ def crm_sync(st, limit=150):
 
 # ---------------- что показать в CRM: вид работ, примерная стоимость, адрес
 
-INFO_V = 2  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
+INFO_V = 3  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
 SUPPLY_WORDS = re.compile(r"постач|поставк|закупівл|закупк|придбан|procure|supply|purchase", re.I)
 _OBL = r"[А-ЯІЇЄҐ][а-яіїєґ'’ʼ-]+(?:ськ|цьк|зьк)(?:а|ої|ій|у|их)"
 TITLE_REGION = re.compile(rf"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?|(?:{_OBL}(?:\s*,\s*|\s+(?:та|і|й)\s+))*{_OBL}\s+(?:обл\.|област\w*)")
@@ -1032,7 +1032,7 @@ def round_uah(x):
 
 def crm_info(st, cfg, rec, t):
     """Дописывает в запись тендера поля для карточки CRM. Сумма есть всегда: бюджет, расчёт бота или разброс по похожим."""
-    for k in ("uah", "est", "est_lo", "est_hi", "est_by", "vol"):
+    for k in ("uah", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind"):
         rec.pop(k, None)
     rec["kind"] = crm_kind(t, cfg)
     p, pk = crm_place(t, cfg)
@@ -1048,16 +1048,18 @@ def crm_info(st, cfg, rec, t):
     usd, total = RATES.get("USD") or 42, None
     try:
         v = work_volume(t, cfg)
+        # «2 лот» с названием всего тендера — не позиция: без мощности или модели прайс подставит случайный товар
+        exact = any(re.search(r"\d\s*(?:к?вт|k?w|а\s*[·*]?\s*год|ah)\b|\b(?:SUN|SE|BOS)-", str(n), re.I) for n, _ in t.get("_positions") or [])
         known = v["kw"] or v["kwh"] or v["pan_kw"] or (v["pan_n"] or 0) >= 5
         rec["vol"] = ", ".join(x for x in (f"{v['kw']:g} кВт" if v["kw"] else "", f"АКБ {v['kwh']:g} кВт·ч" if v["kwh"] else "",
                                            f"панели {v['pan_n']} шт" if (v["pan_n"] or 0) >= 5 and not v["pan_est"] else "") if x) or None
         if rec["kind"] == "supply":
             c = supply_calc(t, cfg)
-            if c and c.get("min_sell"):
+            if c and c.get("min_sell") and (known or exact):
                 total = c["min_sell"]
         if not total:
             e = estimate(t, cfg)
-            if e and (known or t.get("_positions")):  # поставка без монтажа: оборудование + доставка и маржа
+            if e and (known or exact):  # поставка без монтажа: оборудование + доставка и маржа
                 total = e["eq"] * 1.12 if rec["kind"] == "supply" else e["total"]
     except Exception:
         log("CRM, оценка:", traceback.format_exc()[-400:])

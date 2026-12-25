@@ -72,6 +72,16 @@ def test_kinds_and_regions(monkeypatch):
     assert T.title_regions("Гібридна СЕС на 125 кВт") == ""
 
 
+def test_lots_and_foreign_office(monkeypatch):
+    c, st = cfg(monkeypatch), state()
+    monkeypatch.setattr(T, "load_prices", lambda c: [{"group": "Инверторы 1 фаза", "name": "Deye 6 кВт", "spec": "6 кВт", "price": 1000.0}])
+    r = {"title": "x", "cat": CAT, "place": "Avenue de Verdun 10 A, Meylan", "place_kind": "buyer"}
+    title = "LOT 1-2 Tender: закупівля інверторів, акумуляторів та сонячної електростанції для установ"
+    T.crm_info(st, c, r, {"title": title, "items": [], "_positions": [(title, 2)],
+                          "procuringEntity": {"address": {"region": "Avenue de Verdun 10 A, Meylan, Auvergne-Rhône-Alpes"}}})
+    assert r["est_by"] == "similar" and "place" not in r
+
+
 if __name__ == "__main__":
     import pytest
     for name, f in [x for x in globals().items() if x[0].startswith("test_")]:
