@@ -881,12 +881,13 @@ def crm_docs(st):
         for k, r in store.items():
             if not isinstance(r, dict) or not r.get("title"):
                 continue
-            d = {f: r[f] for f in ("tid", "title", "cat", "end", "uah", "at", "final", "digest", "award") if r.get(f) is not None}
+            d = {f: r[f] for f in ("tid", "title", "cat", "end", "uah", "at", "final", "digest", "award",
+                                  "kind", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind", "company") if r.get(f) is not None}
             d["home"] = bool(r.get("home"))
             d["src"] = r.get("src") or "prozorro"
             d["url"] = r.get("url") or (TENDER_URL.format(r.get("tid")) if pref == "t" else "")
             if r.get("place_manual"):
-                d["place"] = short(str(r["place_manual"]), 200)
+                d["place"], d["place_kind"] = short(str(r["place_manual"]), 200), "object"
             v = r.get("votes") or {}
             if v:
                 d["votes"] = {a: list(v.get(a) or []) for a in ("y", "n")}
@@ -917,6 +918,175 @@ def crm_sync(st, limit=150):
     if todo:
         log(f"CRM: отправлено {min(len(todo), limit)} из {len(todo)}")
     return min(len(todo), limit)
+
+
+# ---------------- что показать в CRM: вид работ, примерная стоимость, адрес
+
+INFO_V = 1  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
+SUPPLY_WORDS = re.compile(r"постач|поставк|закупівл|закупк|придбан|procure|supply|purchase", re.I)
+_OBL = r"[А-ЯІЇЄҐ][а-яіїєґ'’ʼ-]+(?:ськ|цьк|зьк)(?:а|ої|ій|у|их)"
+TITLE_REGION = re.compile(rf"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?|(?:{_OBL}(?:\s*,\s*|\s+(?:та|і|й)\s+))*{_OBL}\s+(?:обл\.|област\w*)")
+
+
+def title_regions(title):
+    """Город и области из названия: «в м. Харків та в Дніпропетровській області» → «м. Харків, Дніпропетровська обл.»"""
+    out = []
+    for m in TITLE_REGION.finditer(title or ""):
+        x = m.group(0)
+        for o in (re.findall(_OBL, x) if re.search(r"обл", x) else []):
+            o = re.sub(r"(ськ|цьк|зьк)(?:а|ої|ій|у|их)$", r"\1а", o) + " обл."
+            if o not in out:
+                out.append(o)
+        if not re.search(r"обл", x) and x not in out:
+            out.append(x)
+    return ", ".join(out)
+
+
+MONTAGE_STRONG = re.compile(r"монтажн\w*|з монтаж|та монтаж|пусконалагодж|під ключ|будівельн\w*[^.\n]{0,40}робіт|turnkey|installation (?:works|services)", re.I)
+FOR_INSTALL = re.compile(r"((?:обладнанн|матеріал|комплект|конструкц|кріпленн)\w*[^.;]{0,80}?)\bдля\s+(?:монтаж|встановлен|будівництв)\w*", re.I)
+
+
+def crm_kind(t, cfg):
+    """install / both / supply / services / unclear. both — поставка вместе с монтажом."""
+    # «обладнання та матеріали для монтажу СЕС» — это поставка: монтаж тут назначение, а не работа
+    x = dict(t, title=FOR_INSTALL.sub(r"\1", t.get("title") or ""))
+    head = x["title"] + " " + re.sub(r"<[^>]+>", " ", str(t.get("description") or ""))
+    k = "unclear" if t.get("_unclear") else work_kind(x, cfg)
+    supply = bool(SUPPLY_WORDS.search(head))
+    if k in ("supply", "unclear") and MONTAGE_STRONG.search(FOR_INSTALL.sub(r"\1", " ".join(b for _, b in t.get("_texts") or []))):
+        return "both"
+    if k == "install":
+        return "both" if supply else k
+    if k == "unclear" and (supply or re.search(r"обладнанн|комплект|equipment|\bunits?\b|модул|панелей|інвертори|акумулятори", head, re.I)):
+        return "supply"
+    return k
+
+
+def crm_place(t, cfg):
+    """(адрес, "object" — место монтажа или доставки / "buyer" — только адрес заказчика)."""
+    try:
+        p = locate_object(t, cfg)[0]
+    except Exception as e:
+        log("CRM, адрес:", type(e).__name__, e)
+        p = None
+    title = t.get("title") or ""
+    if not p:
+        p = find_place([("название", title)])[0]
+    if p:
+        return short(p, 200), "object"
+    for i in t.get("items") or []:
+        a = i.get("deliveryAddress") or {}
+        p = short_address(", ".join(str(a[k]) for k in ("streetAddress", "locality", "region") if a.get(k)))
+        if p:
+            return short(p, 200), "object"
+    street = _ADDR_STREET.search(title)
+    p = ", ".join(x for x in (street and street.group(0).strip(), title_regions(title)) if x)
+    if p:
+        return short(p, 200), "object"
+    p = short_address(region_label(t))
+    return (short(p, 200), "buyer") if p and p.lower() not in ("одес", "україна") else (None, None)
+
+
+def similar_uah(st, cat):
+    """(низ, середина, верх) сумм госзакупок той же категории из памяти бота; None — мало данных."""
+    v = sorted(r["uah"] for r in st.get("sent", {}).values()
+               if isinstance(r, dict) and (cat is None or r.get("cat") == cat) and (r.get("uah") or 0) >= 100000)
+    if len(v) < 8 and cat is not None:
+        return similar_uah(st, None)
+    return (v[len(v) // 4], v[len(v) // 2], v[len(v) * 3 // 4]) if len(v) >= 8 else None
+
+
+def round_uah(x):
+    return int(round(x, -4 if x >= 1e6 else -3))
+
+
+def crm_info(st, cfg, rec, t):
+    """Дописывает в запись тендера поля для карточки CRM. Сумма есть всегда: бюджет, расчёт бота или разброс по похожим."""
+    for k in ("uah", "est", "est_lo", "est_hi", "est_by", "vol"):
+        rec.pop(k, None)
+    rec["kind"] = crm_kind(t, cfg)
+    p, pk = crm_place(t, cfg)
+    if p:
+        rec["place"], rec["place_kind"] = p, pk
+    who = (t.get("procuringEntity") or {}).get("name")
+    if who and not rec.get("company"):
+        rec["company"] = short(who, 150)
+    amount, cur, _ = tender_value(t)
+    uah = to_uah(amount, cur) if amount else None
+    if uah:
+        rec["uah"] = round(uah, 2)
+    usd, total = RATES.get("USD") or 42, None
+    try:
+        v = work_volume(t, cfg)
+        rec["vol"] = ", ".join(x for x in (f"{v['kw']:g} кВт" if v["kw"] else "", f"АКБ {v['kwh']:g} кВт·ч" if v["kwh"] else "",
+                                           f"панели {v['pan_n']} шт" if v["pan_n"] and not v["pan_est"] else "") if x) or None
+        if rec["kind"] == "supply":
+            c = supply_calc(t, cfg)
+            if c and c.get("min_sell"):
+                total = c["min_sell"]
+        if not total:
+            e = estimate(t, cfg)
+            if e:  # поставка без монтажа: оборудование + доставка и маржа
+                total = e["eq"] * 1.12 if rec["kind"] == "supply" else e["total"]
+    except Exception:
+        log("CRM, оценка:", traceback.format_exc()[-400:])
+    if total:
+        rec["est"], rec["est_by"] = round_uah(total * usd), "calc"
+    elif not uah:
+        sim = similar_uah(st, rec.get("cat"))
+        if sim:
+            rec["est_lo"], rec["est"], rec["est_hi"], rec["est_by"] = *map(round_uah, sim), "similar"
+    rec["info"] = INFO_V
+
+
+def crm_refetch(key, rec):
+    """Заново открывает тендер на площадке, чтобы собрать поля для CRM. Где нельзя — считаем по названию."""
+    if key.startswith("zk"):
+        d = zakupivli_parse_detail(http(rec["url"], headers={"Accept": "text/html"}, timeout=40).decode("utf-8", "replace"))
+        m = re.search(r"Очікувана вартість:?\s*([\d\s\xa0]+(?:[.,]\d+)?)\s*(?:грн|₴|UAH)", d.get("text") or "")
+        return zk_tender({"title": rec.get("title") or "", "company": rec.get("company") or "", "amount": _num(m.group(1)) if m else None}, d, None)
+    if key.startswith("et"):
+        d = etender_get(key[2:])
+        return et_tender({"title": d.get("title") or rec.get("title"), "organizationFullName": d.get("bidOrganizerTitle"),
+                          "publicBudget": d.get("lotBudget") or None, "publicBudgetCurrencyCode": d.get("lotBudgetCurrencyCode")}, d)
+    desc = ""
+    if key.startswith("un") and rec.get("url"):
+        page = http(rec["url"], headers={"Accept": "text/html"}, timeout=60).decode("utf-8", "replace")
+        i = page.find("Introduction")
+        desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page[i:i + 6000]))).strip() if i >= 0 else ""
+    return {"title": rec.get("title") or "", "description": desc, "items": [], "procuringEntity": {}}
+
+
+def crm_enrich(st, cfg, limit=12):
+    """Открытые коммерческие тендеры без полей для CRM: по несколько за запуск, свежие первыми."""
+    if not os.environ.get("CRM_SYNC_KEY", "").strip():
+        return 0
+    now, todo = datetime.now(timezone.utc), []
+    for k, r in st.get("comm_sent", {}).items():
+        if not isinstance(r, dict) or not r.get("title") or r.get("award") or r.get("info") == INFO_V:
+            continue
+        end = parse_dt(r["end"]) if r.get("end") else None
+        if (end and end > now) or (not end and now_ts() - (r.get("at") or 0) < 45 * 86400):
+            todo.append((k, r))
+    todo.sort(key=lambda x: -(x[1].get("at") or 0))
+    done = 0
+    for k, r in todo[:limit]:
+        if out_of_time():
+            break
+        try:
+            t = crm_refetch(k, r)
+        except Exception as e:
+            r["info_try"] = r.get("info_try", 0) + 1
+            log("CRM, данные тендера:", r.get("tid"), type(e).__name__, "попытка", r["info_try"])
+            if r["info_try"] < 3:
+                continue
+            t = {"title": r.get("title") or "", "items": [], "procuringEntity": {}}
+        r.pop("info_try", None)
+        crm_info(st, cfg, r, t)
+        log("CRM:", r.get("tid"), r["kind"], "|", r.get("place") or "адреса нет", "|", r.get("uah") or r.get("est") or "суммы нет", r.get("est_by") or "")
+        done += 1
+        checkpoint(st)
+    return done
 
 
 # ---------------------------------------------------------------- Prozorro
@@ -2204,6 +2374,7 @@ def _send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
                                               "mid": None, "digest": True, "final": True, "cat": tender_category(t, cfg)[0],
                                               "home": False, "url": url, "src": src,
                                               "end": deadline.isoformat() if deadline else None}
+        crm_info_safe(st, cfg, key, t)
         return True
     mid = tg.send(text, vote_keyboard({}, url, cb_key(key)))
     if mid is None and not tg.dry:
@@ -2212,7 +2383,16 @@ def _send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
                                           "company": short(((t.get("procuringEntity") or {}).get("name")), 150),
                                           "mid": mid, "cat": tender_category(t, cfg)[0], "home": home,
                                           "url": url, "src": src, "end": deadline.isoformat() if deadline else None}
+    crm_info_safe(st, cfg, key, t)
     return True
+
+
+def crm_info_safe(st, cfg, key, t):
+    """Поля для CRM не должны мешать отправке: при ошибке их соберёт crm_enrich."""
+    try:
+        crm_info(st, cfg, st["comm_sent"][key], t)
+    except Exception:
+        log("CRM, поля:", traceback.format_exc()[-400:])
 
 
 def smarttender_scan(st, cfg, tg):
@@ -2335,7 +2515,7 @@ def zakupivli_parse_detail(html_text):
 
 
 def zk_tender(r, d, cfg):
-    """Тендер Zakupivli.Pro из строки списка r и страницы d."""
+    """Тендер Zakupivli.Pro из строки списка r и страницы d. cfg=None — без проверки Одесской области."""
     region = " ".join([d["address"]] + d["places"])
     t = {"title": r["title"], "procurementMethodType": "commercial",
          "value": {"amount": r["amount"], "currency": "UAH"},
@@ -2345,7 +2525,7 @@ def zk_tender(r, d, cfg):
                    zip(d["cpvs"] or [""], (d["places"] or [""]) * max(1, len(d["cpvs"])))],
          "_positions": d.get("positions") or [],
          "_texts": [("страница тендера", d.get("text") or "")], "_docs": d.get("docs") or []}
-    if any(w in region.lower() for w in cfg["home_region_words"]):
+    if cfg and any(w in region.lower() for w in cfg["home_region_words"]):
         t["procuringEntity"]["address"]["region"] = short(region, 150)
     return t
 
@@ -4092,6 +4272,10 @@ def main():
     handle_commands(st, tg, cfg)
     st["last_run"] = now_ts()
     prune(st)
+    try:
+        crm_enrich(st, cfg)
+    except Exception:
+        log("CRM, поля:", traceback.format_exc()[-400:])
     try:
         crm_sync(st)
     except Exception as e:  # сбой CRM не мешает боту; не ушло — уйдёт в следующий раз
