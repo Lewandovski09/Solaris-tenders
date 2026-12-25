@@ -884,6 +884,9 @@ def crm_docs(st):
             d = {f: r[f] for f in ("tid", "title", "cat", "end", "uah", "at", "final", "digest", "award",
                                   "kind", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind", "company") if r.get(f) is not None}
             d["home"] = bool(r.get("home"))
+            if r.get("info"):  # CRM дописывает поля поверх старых: пустое значение стирает прежний адрес и объём
+                for f in ("place", "place_kind", "vol"):
+                    d.setdefault(f, "")
             d["src"] = r.get("src") or "prozorro"
             d["url"] = r.get("url") or (TENDER_URL.format(r.get("tid")) if pref == "t" else "")
             if r.get("place_manual"):
@@ -922,7 +925,7 @@ def crm_sync(st, limit=150):
 
 # ---------------- что показать в CRM: вид работ, примерная стоимость, адрес
 
-INFO_V = 1  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
+INFO_V = 2  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
 SUPPLY_WORDS = re.compile(r"постач|поставк|закупівл|закупк|придбан|procure|supply|purchase", re.I)
 _OBL = r"[А-ЯІЇЄҐ][а-яіїєґ'’ʼ-]+(?:ськ|цьк|зьк)(?:а|ої|ій|у|их)"
 TITLE_REGION = re.compile(rf"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?|(?:{_OBL}(?:\s*,\s*|\s+(?:та|і|й)\s+))*{_OBL}\s+(?:обл\.|област\w*)")
@@ -962,7 +965,34 @@ def crm_kind(t, cfg):
     return k
 
 
+# несколько объектов или лотов: адрес и объём из текста — только часть закупки
+MULTI = re.compile(r"\b(?:установ(?:ах|и)?|закладів|закладах|об['’ʼ]?єкт(?:ів|ах)|institutions|facilities)\b|\blots?\s*\d+\s*[-–]\s*\d|лот\s*№?\s*\d.*лот\s*№?\s*\d", re.I | re.S)
+
+
+def clean_place(p):
+    """Убирает мусор вокруг адреса: «робіт /Address: …», «(Коригування)»."""
+    p = re.sub(r"^.*\b(?:address|адреса?)\s*:\s*", "", p or "", flags=re.I | re.S)
+    p = re.sub(r"\s*\((?:коригування|корегування)\)", "", p, flags=re.I)
+    return p.strip(" ,;/»\"")
+
+
 def crm_place(t, cfg):
+    p, k = _crm_place(t, cfg)
+    p = clean_place(p)
+    if not p:
+        return None, None
+    title = t.get("title") or ""
+    street = _ADDR_STREET.search(title)
+    if k == "object" and street and not _ADDR_STREET.search(p) and re.match(r"(?:м|с|смт)\.", p):
+        p = street.group(0).strip() + ", " + p
+    if k == "buyer" and not re.search(r"[а-яіїєґ]", p, re.I) and not re.search(r"ukrain|oblast|kyiv", p, re.I):
+        return None, None  # заграничный офис заказчика — не место работ
+    if k == "object" and MULTI.search(title) and re.search(r"\d", p):
+        p += " и другие объекты"
+    return short(p, 200), k
+
+
+def _crm_place(t, cfg):
     """(адрес, "object" — место монтажа или доставки / "buyer" — только адрес заказчика)."""
     try:
         p = locate_object(t, cfg)[0]
@@ -1018,20 +1048,21 @@ def crm_info(st, cfg, rec, t):
     usd, total = RATES.get("USD") or 42, None
     try:
         v = work_volume(t, cfg)
+        known = v["kw"] or v["kwh"] or v["pan_kw"] or (v["pan_n"] or 0) >= 5
         rec["vol"] = ", ".join(x for x in (f"{v['kw']:g} кВт" if v["kw"] else "", f"АКБ {v['kwh']:g} кВт·ч" if v["kwh"] else "",
-                                           f"панели {v['pan_n']} шт" if v["pan_n"] and not v["pan_est"] else "") if x) or None
+                                           f"панели {v['pan_n']} шт" if (v["pan_n"] or 0) >= 5 and not v["pan_est"] else "") if x) or None
         if rec["kind"] == "supply":
             c = supply_calc(t, cfg)
             if c and c.get("min_sell"):
                 total = c["min_sell"]
         if not total:
             e = estimate(t, cfg)
-            if e:  # поставка без монтажа: оборудование + доставка и маржа
+            if e and (known or t.get("_positions")):  # поставка без монтажа: оборудование + доставка и маржа
                 total = e["eq"] * 1.12 if rec["kind"] == "supply" else e["total"]
     except Exception:
         log("CRM, оценка:", traceback.format_exc()[-400:])
     if total:
-        rec["est"], rec["est_by"] = round_uah(total * usd), "calc"
+        rec["est"], rec["est_by"] = round_uah(total * usd), "part" if MULTI.search(t.get("title") or "") else "calc"
     elif not uah:
         sim = similar_uah(st, rec.get("cat"))
         if sim:

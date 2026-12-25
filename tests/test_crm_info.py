@@ -45,7 +45,7 @@ def test_budget_and_failures(monkeypatch):
     assert [T.crm_enrich(st, c) for _ in range(3)] == [0, 0, 1]
     d = T.crm_docs(st)["czkR-1"]
     assert d["place"] == "Миколаївська обл., Запорізька обл." and d["kind"] == "both"
-    assert d["est_by"] == "similar" and d["est_lo"] < d["est"] < d["est_hi"]
+    assert d["est_by"] == "similar" and "кВт" not in (d.get("vol") or "") and d["est_lo"] < d["est"] < d["est_hi"]
 
 
 def test_closed_skipped(monkeypatch):
@@ -66,6 +66,9 @@ def test_kinds_and_regions(monkeypatch):
     pl = lambda s: T.crm_place({"title": s, "items": []}, c)
     assert pl("Реконструкція за адресою: Дніпропетровська область, село Саївка, вулиця Дніпровська, 31 шляхом встановлення СЕС")[0].endswith("вулиця Дніпровська, 31")
     assert pl("Нове будівництво СЕС по вул. Дачній, 44-в в м. Первомайську, Миколаївська область")[0].startswith("вул. Дачній, 44-в, м. Первомайську")
+    assert pl("Нове будівництво СЕС по вул. Дачній, 44-в в м. Первомайську, Миколаївська область (Коригування)")[0] == "вул. Дачній, 44-в, м. Первомайську, Миколаївська обл."
+    assert T.clean_place("робіт /Address: Mykhailivka settlement, Mykolaiv oblast") == "Mykhailivka settlement, Mykolaiv oblast"
+    assert T.MULTI.search("СЕС для закладів охорони здоров’я") and T.MULTI.search("LOT 1-2 Tender") and not T.MULTI.search("Гібридна СЕС за об'єктом школа")
     assert T.title_regions("Гібридна СЕС на 125 кВт") == ""
 
 
