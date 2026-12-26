@@ -920,7 +920,12 @@ def crm_pull(st, tg):
     key = os.environ.get("CRM_SYNC_KEY", "").strip()
     if not key or not tg.token or not tg.chat:
         return 0
-    picks = http_json(CRM_URL, data={"ops": [], "picks": True}, headers={"Authorization": "Bearer " + key}).get("picks") or []
+    picks = http_json(CRM_URL, data={"ops": [], "picks": True}, headers={"Authorization": "Bearer " + key})
+    try:
+        st["crm_rate"] = float(str(picks.get("rate") or "").replace(" ", "").replace(",", "."))
+    except ValueError:
+        pass
+    picks = picks.get("picks") or []
     ids = {crm_id(p, k): (p, k, r) for p, part in (("t", "sent"), ("c", "comm_sent"))
            for k, r in st.get(part, {}).items() if isinstance(r, dict) and r.get("title")}
     new = []
@@ -2606,19 +2611,79 @@ def queue_digest(st, cfg, t, src, url, deadline, key=None):
         "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg), "key": key})
 
 
-def _digest_like_crm(st, x):
-    """Место и сумма в сводке — те же, что в карточке CRM: группа и CRM не должны расходиться."""
+# ---------------- список в группе — те же слова, суммы и порядок, что в разделе «Тендеры» в CRM (app.js: tOwn, TK, tCat, tAddr, tCost, tLeft)
+
+CRM_KIND = {"install": "Монтаж", "both": "Поставка и монтаж", "supply": "Поставка", "services": "Услуги", "unclear": "Поставка или монтаж, не указано"}
+CRM_GROUPS = ("Горит: 2 дня и меньше", "На этой неделе", "Есть время", "Срок не указан")
+
+
+def crm_rec(st, x):
+    """Запись тендера, которую показывает CRM. Нет ключа или данных ещё нет — строка будет по-старому."""
     r = st.get("comm_sent", {}).get(x.get("key") or "")
-    if not isinstance(r, dict) or not r.get("info"):
-        return
-    if r.get("place"):
-        x["where"] = ("" if r.get("place_kind") == "object" else "объект не указан, заказчик: ") + r["place"]
-    usd = RATES.get("USD") or 42
-    if r.get("est") and not x.get("budget"):
-        x["est"] = round(r["est"] / usd / 100) * 100
-        x["est_by"] = r.get("est_by")
-        if r.get("est_by") == "similar":
-            x["est_lo"], x["est_hi"] = (round(r[k] / usd / 100) * 100 for k in ("est_lo", "est_hi"))
+    return r if isinstance(r, dict) and r.get("info") else None
+
+
+def days_to(end):
+    e = parse_dt(end) if isinstance(end, str) else end
+    return (e.astimezone(KYIV).date() - datetime.now(KYIV).date()).days if e else None
+
+
+def crm_group(end):
+    n = days_to(end)
+    return 3 if n is None else 0 if n <= 2 else 1 if n <= 7 else 2
+
+
+def crm_usd(n, rate):
+    x = n / rate
+    k = 1000 if x >= 1e5 else 100 if x >= 1e4 else 50
+    return f"{(int(x / k + .5) * k) or round(x):,} $".replace(",", " ")
+
+
+def crm_mln(n):
+    return (f"{n / 1e6:.1f}".rstrip("0").rstrip(".").replace(".", ",") + " млн") if n >= 1e6 else f"{int(n / 1e3 + .5)} тыс"
+
+
+def crm_cost(r, rate):
+    vol = ": " + r["vol"] if r.get("vol") else ""
+    if r.get("uah"):
+        return "≈ " + crm_usd(r["uah"], rate), "бюджет заказчика " + fmt_money(r["uah"], "UAH") + (f", оценка бота ≈ {crm_usd(r['est'], rate)}" if r.get("est") else "")
+    if not r.get("est"):
+        return "бот считает", "появится после проверки"
+    m, g = crm_usd(r["est"], rate), f", {crm_mln(r['est'])} грн"
+    if r.get("est_by") == "similar":
+        return "≈ " + m, f"грубо{g}, похожие стоят {crm_usd(r['est_lo'], rate)} – {crm_usd(r['est_hi'], rate)}"
+    if r.get("est_by") == "part":
+        return "от ≈ " + m, "несколько объектов, посчитана часть" + g + vol
+    return "≈ " + m, "оценка бота" + g + vol
+
+
+def crm_addr(r):
+    pls = [p for p in r.get("places") or [] if p]
+    if not r.get("place"):
+        return "Адрес не указан, смотрите документы"
+    if r.get("place_kind") == "buyer":
+        return f"Объект не указан. Заказчик: <b>{esc(r['place'])}</b>"
+    what = {"supply": "Куда везти", "unclear": "Где объект"}.get(r.get("kind"), "Где монтаж")
+    p = re.sub(r" и другие объекты$", "", r["place"]) if pls else r["place"]
+    obj = f"{len(pls)} {plural(len(pls), 'объект', 'объекта', 'объектов')}"
+    only_region = "обл" in r["place"] and not re.search(r"\d", r["place"])
+    return f"{what}: <b>{esc(p)}</b>" + ("" if not pls else f" · {obj}" if only_region else f" · всего {obj}")
+
+
+def crm_line(i, r, x, rate):
+    src, url, cat = str(r.get("src") or ""), str(r.get("url") or ""), str(r.get("cat") or "")
+    own = ("Государственный" if src == "prozorro" or re.search(r"prozorro\.gov|publichni-zak", url, re.I)
+           else "Донорский" if re.search(r"undp|contracts ?finder|донор", src, re.I) else "Частный")
+    cat = "Резерв, АКБ" if cat.startswith("🔋") else "Солнечная станция" if cat.startswith("☀") else re.sub(r"^\W+", "", cat)
+    end, n = x.get("end") or r.get("end"), days_to(x.get("end") or r.get("end"))
+    left = ("срок не указан" if n is None else "последний день" if n <= 0 else "остался 1 день" if n == 1 else f"ещё {n} {plural(n, 'день', 'дня', 'дней')}")
+    cost, how = crm_cost(r, rate)
+    src = "SmartTender" if "smarttender" in src.lower() else re.sub(r"^mail:", "", src)
+    return (f"\n{i}. <a href=\"{esc_attr(url)}\"><b>{esc(to_ru(r.get('title')))}</b></a>\n"
+            f"    {own} · {CRM_KIND.get(r.get('kind'), CRM_KIND['unclear'])}" + (" · Одесская обл." if r.get("home") else "") + (f" · {esc(cat)}" if cat else "") + "\n"
+            f"    📍 {crm_addr(r)}\n"
+            f"    💰 <b>{cost}</b> {esc(how)}\n"
+            f"    ⏳ " + (f"до {parse_dt(end).astimezone(KYIV):%d.%m}, " if n is not None else "") + f"{left} · {esc(src)}\n")
 
 
 DIGEST_KEEP_DAYS = 7  # тендеры из рассылок без срока держим в сводке не дольше недели
@@ -2678,8 +2743,7 @@ def _digest_line(i, x):
             + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
             + f"    📍 {esc(to_ru(x.get('where') or 'область не указана'))}\n"
             + f"    💰 Бюджет: {esc(x.get('budget') or 'не указан')}"
-            + (f" · грубо ≈{x['est']:,} $; похожие стоят {x['est_lo']:,}–{x['est_hi']:,} $".replace(",", " ").replace(";", ",") if x.get("est") and x.get("est_lo")
-               else f" · оценка бота {'от ' if x.get('est_by') == 'part' else ''}≈{x['est']:,} $".replace(",", " ") if x.get("est")
+            + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est")
                else f" · оценить не удалось: {esc(x['est_why'])}" if not x.get("budget") and x.get("est_why")
                else " · оценки нет: мало данных" if not x.get("budget") else "")
             + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n    ⏳ срок не указан") + f" · {esc(x.get('src'))}\n")
@@ -2693,7 +2757,7 @@ def requeue_open(st):
         if not isinstance(r, dict) or not r.get("digest") or k in have or r.get("award") or not r.get("title"):
             continue
         end = parse_dt(r.get("end"))
-        if end > now if end else now_ts() - (r.get("at") or 0) < 14 * 86400:
+        if end > now if end else now_ts() - (r.get("at") or 0) < 21 * 86400:  # как tOpen в CRM
             q.append({"cat": r.get("cat"), "title": r["title"], "url": r.get("url"), "src": r.get("src"), "where": None,
                       "end": r.get("end"), "est": None, "who": r.get("company"), "key": k,
                       "budget": fmt_money(r["uah"], "UAH") if r.get("uah") else None,
@@ -2718,14 +2782,17 @@ def send_digest(st, cfg, tg, force=False):
     if not q:
         log("Сводка других областей: все тендеры уже закрыты на площадках")
         return
-    for x in q:
-        _digest_like_crm(st, x)
-    q.sort(key=lambda x: ((x.get("cat") or "")[:2] not in ("☀️", "🔋"), x.get("end") or "9"))
+    q.sort(key=lambda x: (crm_group(x.get("end")), x.get("end") or "9", (x.get("cat") or "")[:2] not in ("☀️", "🔋")))
+    rate = st.get("crm_rate") or RATES.get("USD") or 42
     total = len(q)
     head = f"🗂 <b>Тендеры других областей</b> · {total}\n<i>Одесская область приходит сразу отдельными карточками</i>\n"
-    chunks, cur, items = [], head, []
+    chunks, cur, items, grp = [], head, [], None
+    sizes = [crm_group(x.get("end")) for x in q]
     for i, x in enumerate(q, 1):
-        line = _digest_line(i, x)
+        rec, g = crm_rec(st, x), sizes[i - 1]
+        line = crm_line(i, rec, x, rate) if rec else _digest_line(i, x)
+        if g != grp:
+            line, grp = f"\n<b>{CRM_GROUPS[g]}</b> · {sizes.count(g)}\n" + line.lstrip("\n"), g
         if items and len(cur) + len(line) > TG_LIMIT:
             chunks.append((cur, items))
             cur, items = "", []
@@ -4652,6 +4719,10 @@ def main():
         return
     if mode == "open":
         load_rates()
+        try:
+            crm_pull(st, tg)
+        except Exception as e:
+            log("CRM, решения:", e)
         requeue_open(st)
         send_digest(st, cfg, tg, force=True)
         save_state(st)
@@ -4715,6 +4786,10 @@ def main():
             alert_once(st, tg, "mail-down", "⚠️ Не получается прочитать почту с рассылками тендеров 3 раза подряд.", 24)
     reminders(st, cfg, tg)
     try:
+        crm_pull(st, tg)
+    except Exception:
+        log("CRM, решения:", traceback.format_exc()[-400:])
+    try:
         send_digest(st, cfg, tg)
     except Exception:
         log("Сводка областей:", traceback.format_exc())
@@ -4725,10 +4800,6 @@ def main():
     handle_commands(st, tg, cfg)
     st["last_run"] = now_ts()
     prune(st)
-    try:
-        crm_pull(st, tg)
-    except Exception:
-        log("CRM, решения:", traceback.format_exc()[-400:])
     try:
         crm_enrich(st, cfg)
         crm_gov_places(st, cfg)
