@@ -2151,7 +2151,7 @@ _NOT_SITE = re.compile(r"(?i)юридичн|поштов|р/р|рахун|бан
 _ADDR_PRE = re.compile(r"(?:(?:[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}(?:ська|цька|зька)\s(?:обл\.?|область)|[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}(?:ський|цький|зький)\s(?:р-н|район)|[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}\s(?:ОТГ|ТГ|громада))\s?,\s?){1,3}$")
 _ADDR_FULL = re.compile(
     r"(?:\b(?:м|с|смт|сел)\.\s?|\b(?:місто|село|селище|смт)\s+)[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?\s*,?\s*"
-    r"(?:вул\.?|вулиц[яі]|просп\.?|проспект|пров\.?|провулок|бульв?\.?|бульвар|пл\.|площа|шосе)\s*[^,;/\n]{2,40}?,?\s*(?:№\s*)?(?:буд(?:инок|\.)?\s*)?\d+(?:\s?[-/]?\s?[А-ЯІЇЄҐа-яіїєґ](?![\w'’ʼ]))?(?:/\d+)?")
+    r"(?:вул\.?|вулиц[яі]|просп\.?|проспект|пров\.?|провулок|бульв?\.?|бульвар|пл\.|площа|шосе)\s*[^,;/\n]{2,40}?,?\s*(?:№\s*)?(?:буд(?:инок|\.)?\s*)?\d{1,4}(?!\d)(?:\s?[-/]?\s?[А-ЯІЇЄҐа-яіїєґ](?![\w'’ʼ]))?(?:/\d{1,4}(?!\d))?")
 
 
 def _addr_key(p):
@@ -2174,9 +2174,38 @@ def all_places(texts, buyer=""):
                 continue
             p = clean_place(re.sub(r"\s+", " ", (pre.group(0) if pre else "") + m.group(0)))
             k = _addr_key(p)
-            if k and k not in skip and (k not in out or len(p) > len(out[k])):
+            p = re.sub(r"\s+,", ",", re.sub(r"\b(м|с|смт)\.(?=[А-ЯІЇЄҐ])", r"\1. ", p))
+            if not k or k in skip:
+                continue
+            same = next((q for q in out if _same_addr(q, k)), None)  # тот же дом с опечаткой в улице
+            if same is None:
                 out[k] = short(p, 160)
+            elif len(p) > len(out[same]):
+                out[same] = short(p, 160)
     return list(out.values())
+
+
+def _same_addr(a, b):
+    import difflib
+    ra, rb = (re.match(r"(\D*?)(\d.*)$", x) for x in (a, b))
+    if not ra or not rb:
+        return a == b
+    return (ra.group(2).startswith(rb.group(2)) or rb.group(2).startswith(ra.group(2))) and re.match(r"\d+", ra.group(2)).group(0) == re.match(r"\d+", rb.group(2)).group(0) \
+        and difflib.SequenceMatcher(None, ra.group(1), rb.group(1)).ratio() >= 0.8
+
+
+_INST = re.compile(r"(?i)лікарн|амбулатор|диспансер|поліклінік|ліце[йю]|гімназ|школа|дитяч\w* сад|центр первинної|медичн\w* центр|заклад з надання|пологов|насосн\w* станц|hospital|clinic|school|lyceum")
+
+
+def all_institutions(texts):
+    """Названия учреждений из списка объектов, когда адресов нет: по ним место находится на карте."""
+    out = []
+    for _, txt in texts:
+        for l in (txt or "").split("\n"):
+            l = re.sub(r"\s+", " ", l).strip(" ,;.•-–—\t0123456789")
+            if 12 <= len(l) <= 130 and re.match(r"[А-ЯІЇЄҐA-Z«\"]", l) and _INST.search(l) and not re.search(r"(?i)[:?]|постач|закуп|тендер|учасник|підтвердж|procure|supplier|shall|must|повин", l) and l not in out:
+                out.append(l)
+    return out[:30]
 
 
 def _xml_text(z, names):
@@ -2373,7 +2402,10 @@ def locate_object(t, cfg, max_docs=12):
         place, src = found[0], (read[-1][0] if read else src)
     elif place_score(place) < 3 and len(found) > 1 and len(found) <= 40:
         place, src = place or found[0], src or (read[-1][0] if read else "")
-    t["_places"] = found[:40] if len(found) > 1 else []
+    # чужие адреса из типовых документов не показываем: список — только когда объектов в закупке несколько
+    t["_places"] = found[:40] if len(found) > 1 and (many or place_score(place) < 3) else []
+    if many and not found:
+        t["_places"] = all_institutions(read)
     t["_place"] = (place, src, checked)
     return t["_place"]
 
@@ -4384,9 +4416,11 @@ def main():
                     continue
                 log("МЕСТА", r.get("tid"), "|", short(r["title"], 70), "\n   было:", old, "\n   стало:", new.get("place"), new.get("place_kind"), "\n   все:", new.get("places"),
                     "\n   документы:", len(t.get("_docs") or []), [len(x) for x in (t.get("_doc_cache") or {}).values()])
-                if place_score(new.get("place")) < 3:
+                if not t.get("_docs"):
+                    log("      описание:", short(re.sub(r"<[^>]+>", " ", str(t.get("description") or "")), 1500), "|", [short(x[1], 300) for x in t.get("_texts") or []])
+                if place_score(new.get("place")) < 3 or "другие объекты" in (new.get("place") or "") and not new.get("places"):
                     for u, x in (t.get("_doc_cache") or {}).items():
-                        hit = [short(l, 160) for l in x.split("\n") if re.search(r"(?i)адрес|місц|address|location|обл|вул\.|м\. ", l)][:12]
+                        hit = [short(l, 160) for l in x.split("\n") if re.search(r"(?i)адрес|місц|address|location|oblast|street|обл|вул\.|м\. ", l)][:25]
                         log("      ", u[-34:], hit)
         return
     if mode == "where":
