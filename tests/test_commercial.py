@@ -109,5 +109,5 @@ class G:
 g = G()
 T.handle_vote(st, g, {"id": "1", "data": f"v:y:c{key[:16]}", "from": {"first_name": "Георгий"}, "message": {"chat": {"id": -1}, "message_id": 3}})
 kb = [p for m, p in g.calls if m == "editMessageReplyMarkup"][0]["reply_markup"]["inline_keyboard"]
-assert kb[0][0]["url"].startswith("https://") and "Георгий" in kb[1][0]["text"], kb
+assert kb[0][0]["url"].startswith("https://") and kb[1][0]["text"] == "👍 Берём ✓", kb
 print("\nКоммерческие тендеры — ОК")

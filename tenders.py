@@ -412,7 +412,6 @@ def chat_moved(st, tg):
     for v in cards:
         if (v.get("mid") or 0) > 0:
             v["mid"] = -v["mid"]
-    (st.get("digest") or {}).pop("msgs", None)
     st["chat"] = mark
     return True
 
@@ -782,41 +781,15 @@ VOTE_LABELS = {"y": "👍 Берём", "n": "👎 Не наше"}
 
 
 def vote_names(s, act):
-    """Кто за этот вариант: нажавшие в группе и тот, кто решил в CRM."""
+    """Кто за этот вариант: нажавшие в группе и тот, кто решил в CRM (для сводки недели и отметки на кнопке)."""
     names = list((s.get("votes") or {}).get(act) or [])
     if s.get("pick") == act:
         names.append((s.get("pick_by") or "решено") + " (CRM)")
     return names
 
 
-def digest_keyboard(st, rows):
-    """Кнопки под списком тендеров: на каждый номер своя пара. rows — [[номер, ключ записи], …]."""
-    out = []
-    for num, k in rows:
-        s = st.get("comm_sent", {}).get(k)
-        if not isinstance(s, dict):
-            continue
-        line = []
-        for act in ("y", "n"):
-            names = vote_names(s, act)
-            line.append({"text": short(f"{num}. " + (VOTE_LABELS[act].split()[0] + " " + ", ".join(names) if names else VOTE_LABELS[act]), 40),
-                         "callback_data": f"v:{act}:{cb_key(k)}"})
-        out.append(line)
-    return out
-
-
-def redraw_votes(st, tg, k, rec, key, mid=None, chat=None):
-    """Перерисовать кнопки: под карточкой или под списком, где стоит этот тендер."""
-    msgs = (st.get("digest") or {}).get("msgs") or {}
-    hits = [m for m, rows in msgs.items() if any(x[1] == k for x in rows)] if key[:1] == "c" else []
-    for m in hits:
-        tg.call("editMessageReplyMarkup", {"chat_id": chat or tg.chat, "message_id": int(m),
-                                           "reply_markup": {"inline_keyboard": digest_keyboard(st, msgs[m])}})
-    mid = mid or rec.get("mid") or 0
-    if mid > 0 and str(mid) not in hits:
-        url = rec.get("url") or (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
-        tg.call("editMessageReplyMarkup", {"chat_id": chat or tg.chat, "message_id": mid,
-                                           "reply_markup": {"inline_keyboard": vote_keyboard(rec, url, key)}})
+# под списком — одна кнопка: решают в CRM (просьба Георгия 26.12.2026)
+DIGEST_BUTTON = [[{"text": "Открыть тендеры в CRM", "url": "https://solaris-crm.pages.dev/#tend"}]]
 
 
 def vote_keyboard(s, url, key):
@@ -824,8 +797,7 @@ def vote_keyboard(s, url, key):
     v = s.get("votes") or {}
     row = []
     for act in ("y", "n"):
-        names = vote_names(s, act)
-        label = VOTE_LABELS[act] + (": " + ", ".join(names) if names else "")
+        label = VOTE_LABELS[act] + (" ✓" if vote_names(s, act) else "")  # без имён: кто решил, видно в CRM
         row.append({"text": short(label, 40), "callback_data": f"v:{act}:{key}"})
     open_text = {"p": "Открыть план", "c": "Открыть на площадке"}.get(key[:1], "Открыть в Prozorro")
     return [[{"text": open_text, "url": url}], row]
@@ -888,7 +860,10 @@ def handle_vote(st, tg, cq):
             note = "Отмечено: " + VOTE_LABELS[act]
     else:
         note = "Эта кнопка больше не используется"
-    redraw_votes(st, tg, k, rec, key, msg.get("message_id"), (msg.get("chat") or {}).get("id"))
+    url = rec.get("url") or (PLAN_URL if key.startswith("p") else TENDER_URL).format(rec.get("tid"))
+    tg.call("editMessageReplyMarkup", {"chat_id": (msg.get("chat") or {}).get("id") or tg.chat,
+                                       "message_id": msg.get("message_id") or rec.get("mid"),
+                                       "reply_markup": {"inline_keyboard": vote_keyboard(rec, url, key)}})
     tg.call("answerCallbackQuery", {"callback_query_id": cq["id"], "text": note}, quiet=True)
 
 
@@ -935,24 +910,24 @@ def crm_pull(st, tg):
             continue
         was, now_ = r.get("pick") or "", x.get("pick") if x.get("pick") in ("y", "n") else ""
         r["pick_at"], r["pick_by"] = x["at"], short(str(x.get("by") or ""), 20)
-        had = was or (r.get("votes") or {}).get("y") or (r.get("votes") or {}).get("n")
+        took = was == "y" if was else bool((r.get("votes") or {}).get("y"))
         if now_:
             r["pick"] = now_
         else:  # «Снять решение» в CRM стирает и отметки из группы, как и на экране CRM
             r.pop("pick", None)
             r.pop("votes", None)
-        redraw_votes(st, tg, k, r, cb_key(k) if p == "c" else "t" + k[:16])
-        # госзакупки в группу не присылаются: о них пишем, только если их берут
-        if (now_ != was if now_ else had) and (r.get("mid") or r.get("digest") or now_ == "y"):
+        if (r.get("mid") or 0) > 0:  # карточка Одесской области: отметка на кнопке
+            url = r.get("url") or TENDER_URL.format(r.get("tid"))
+            tg.call("editMessageReplyMarkup", {"chat_id": tg.chat, "message_id": r["mid"], "reply_markup": {
+                "inline_keyboard": vote_keyboard(r, url, cb_key(k) if p == "c" else "t" + k[:16])}})
+        # пишем только о том, что берём, и если передумали; «не наше» — без сообщения
+        if (now_ == "y") != took:
             new.append((k, r, now_))
     if not new:
         return 0
-    text = "\n\n".join(f"{ {'y': '👍', 'n': '👎'}.get(v, '↩️') } <b>{esc(r['pick_by'] or 'В CRM')}</b>: "
-                       f"{ {'y': 'берём', 'n': 'не наше'}.get(v, 'решение снято') }\n"
+    text = "\n\n".join(("👍 <b>Берём</b>\n" if v == "y" else "↩️ <b>Передумали, не берём</b>\n") +
                        f"<a href=\"{esc_attr(r.get('url') or TENDER_URL.format(r.get('tid')))}\">{esc(short(to_ru(r['title']), 150))}</a>" for _, r, v in new[:15])
-    msgs = (st.get("digest") or {}).get("msgs") or {}
-    k, r, _ = new[0]
-    reply = (r.get("mid") or next((int(m) for m, rows in msgs.items() if any(x[1] == k for x in rows)), None)) if len(new) == 1 else None
+    reply = new[0][1].get("mid") if len(new) == 1 else None
     tg.send(text + (f"\n\nИ ещё {len(new) - 15}" if len(new) > 15 else ""), reply_to=reply)
     log("Решения из CRM:", len(new))
     return len(new)
@@ -2800,16 +2775,10 @@ def send_digest(st, cfg, tg, force=False):
         items.append(x)
     chunks.append((cur, items))
     for text, part in chunks:
-        rows = [[n, x["key"]] for n, x in enumerate(q, 1) if x.get("key") in st.get("comm_sent", {}) and any(x is y for y in part)]
-        mid = tg.send(text, digest_keyboard(st, rows) or None)
-        if mid is None and not tg.dry:
+        if tg.send(text, DIGEST_BUTTON if part is chunks[-1][1] else None) is None and not tg.dry:
             # уже отправленные части из очереди убраны — при повторе они не придут второй раз
             log(f"Сводка других областей: отправлено {total - len(dg['queue'])} из {total}, остальное позже")
             return
-        if mid and rows:
-            dg.setdefault("msgs", {})[str(mid)] = rows
-            for m in sorted(dg["msgs"], key=int)[:-60]:
-                del dg["msgs"][m]
         dg["queue"] = [x for x in dg["queue"] if not any(x is y for y in part)]
         checkpoint(st, every=0)
     dg["queue"], dg["last"] = [], today
@@ -3956,7 +3925,7 @@ def weekly_report(st, cfg, tg, force=False):
     taken = [v for v in allrec if vote_names(v, "y") and v.get("pick") != "n"
              and (not v.get("final") or v.get("digest") and (parse_dt(v.get("end")) or utc) >= utc and v.get("at", 0) > now_ts() - 45 * 86400)]
     for v in taken[:10]:
-        lines.append(f"• {esc(', '.join(vote_names(v, 'y')))}: {esc(short(v['title'], 60))}")
+        lines.append(f"• {esc(short(v['title'], 60))}")
     nocat = {}
     for v in allrec:
         if v.get("at", 0) > t7 and (v.get("votes") or {}).get("n") and not (v.get("votes") or {}).get("y"):

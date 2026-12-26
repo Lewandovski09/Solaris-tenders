@@ -29,30 +29,20 @@ def test_votes(monkeypatch):
     T.requeue_open(st)
     assert len(st["digest"]["queue"]) == 3  # старый без срока не повторяем
     T.send_digest(st, {}, tg, force=True)
-    mid, text, kb, _ = tg.sent[0]
-    assert len(kb) == 3 and kb[1][0]["text"] == "2. 👍 Берём" and all(len(b["callback_data"].encode()) <= 64 for r in kb for b in r)
-    # нажатие в группе: меняется только своя строка, остальные кнопки на месте
-    cq = {"id": "1", "data": kb[1][0]["callback_data"], "from": {"id": 7, "first_name": "Виталий"}, "message": {"message_id": mid, "chat": {"id": -1001}}}
-    T.handle_vote(st, tg, cq)
-    m, p = tg.calls[0]
-    new = p["reply_markup"]["inline_keyboard"]
-    assert m == "editMessageReplyMarkup" and len(new) == 3 and new[1][0]["text"] == "2. 👍 Виталий" and new[0] == kb[0]
-    assert sum(1 for c in tg.calls if c[0] == "editMessageReplyMarkup") == 1
-    assert T.crm_docs(st)["czkR-2"]["votes"] == {"y": ["Виталий"], "n": []}
-    # решение в CRM
-    picks = [{"id": "czkR-1", "pick": "y", "by": "Георгий", "at": 10}, {"id": "t" + "b" * 16, "pick": "n", "by": "Георгий", "at": 10}]
-    monkeypatch.setattr(T, "http_json", lambda url, **k: {"ok": True, "picks": picks})
+    kb = tg.sent[0][2]
+    assert len(kb) == 1 and len(kb[0]) == 1 and kb[0][0]["url"].endswith("/#tend")
+    st["comm_sent"]["zkR-9"] = rec(9, digest=False, mid=77)
+    picks = [{"id": "czkR-1", "pick": "y", "by": "Георгий", "at": 10}, {"id": "czkR-2", "pick": "n", "by": "Георгий", "at": 10}, {"id": "czkR-9", "pick": "y", "by": "Георгий", "at": 10}]
+    monkeypatch.setattr(T, "http_json", lambda url, **k: {"ok": True, "picks": picks, "rate": "45,50"})
     tg.calls.clear()
-    assert T.crm_pull(st, tg) == 1  # «не наше» по госзакупке в группу не идёт
-    assert tg.calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["text"] == "1. 👍 Георгий (CRM)"
-    assert "<b>Георгий</b>: берём" in tg.sent[-1][1] and tg.sent[-1][3] == mid
+    assert T.crm_pull(st, tg) == 2 and st["crm_rate"] == 45.5  # «не наше» — без сообщения
+    t = tg.sent[-1][1]
+    assert "👍 <b>Берём</b>" in t and "СЕС 1" in t and "СЕС 9" in t and "СЕС 2" not in t and "Георгий" not in t
+    assert len(tg.calls) == 1 and tg.calls[0][1]["message_id"] == 77 and tg.calls[0][1]["reply_markup"]["inline_keyboard"][1][0]["text"] == "👍 Берём ✓"
     n = len(tg.sent)
     assert T.crm_pull(st, tg) == 0 and len(tg.sent) == n  # второй раз не повторяем
-    # снятие решения в CRM стирает и отметки группы
-    picks[:] = [{"id": "czkR-2", "pick": "", "by": "Георгий", "at": 20}, {"id": "t" + "b" * 16, "pick": "y", "by": "Георгий", "at": 30}]
-    assert T.crm_pull(st, tg) == 2 and not T.vote_names(st["comm_sent"]["zkR-2"], "y")
-    assert "решение снято" in tg.sent[-1][1] and "Госзакупка" in tg.sent[-1][1]
-    # старый ответ CRM без решений ничего не ломает
+    picks[:] = [{"id": "czkR-1", "pick": "", "by": "Георгий", "at": 20}, {"id": "czkR-2", "pick": "", "by": "Г", "at": 20}]
+    assert T.crm_pull(st, tg) == 1 and "Передумали" in tg.sent[-1][1]
     monkeypatch.setattr(T, "http_json", lambda url, **k: {"ok": True})
     assert T.crm_pull(st, tg) == 0
 
@@ -61,4 +51,4 @@ def test_card_buttons():
     st, tg = {"comm_sent": {"zkR-1": rec(1, digest=False, mid=77)}}, TG()
     T.handle_vote(st, tg, {"id": "1", "data": "v:n:" + T.cb_key("zkR-1"), "from": {"id": 1, "first_name": "Ан"}, "message": {"message_id": 77, "chat": {"id": -1001}}})
     kb = tg.calls[0][1]["reply_markup"]["inline_keyboard"]
-    assert kb[0][0]["url"] and kb[1][1]["text"] == "👎 Не наше: Ан"
+    assert kb[0][0]["url"] and kb[1][1]["text"] == "👎 Не наше ✓"

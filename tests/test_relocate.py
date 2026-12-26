@@ -30,7 +30,7 @@ texts = {p["message_id"]: (p["text"], p["reply_markup"]) for m, p in calls if m 
 assert set(texts) == {277, 279}
 t1, kb1 = texts[277]
 assert "🎯 Объект: <b>Одеська обл., с. Виноградівка" in t1 and "Одесская область" in t1
-assert kb1["inline_keyboard"][1][0]["text"] == "👍 Берём: Vitalii"
+assert kb1["inline_keyboard"][1][0]["text"] == "👍 Берём ✓"
 assert st["comm_sent"]["zkR-UA-1"]["home"] is True
 t2, _ = texts[279]
 assert "🎯 Объект: <b>не указан</b>" in t2
