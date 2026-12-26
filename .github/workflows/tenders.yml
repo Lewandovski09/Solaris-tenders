@@ -9,7 +9,7 @@ on:
         description: "check — проверка, test — тест, help — памятка, status — состояние, setup — меню, refresh — кнопки на старые тендеры, weekly — сводка сейчас"
         default: check
         type: choice
-        options: [check, cmd, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where, relocate, setplace, probe, webhook, webhook-off]
+        options: [check, cmd, commercial, test, help, status, setup, docs, delete, cleanup, refresh, weekly, purge, purge_gov, where, places, relocate, setplace, probe, webhook, webhook-off]
       arg:
         description: "Для cleanup: id тендеров Prozorro через запятую. Для where: ссылки Zakupivli.Pro или id E-Tender через запятую"
         default: ""
@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
 
       - name: Библиотека для чтения PDF (поиск места объекта)
-        run: pip install -q "pypdf==5.1.0" || echo "::warning::pypdf не установился — PDF-документация читаться не будет"
+        run: pip install -q "pypdf==5.1.0" "xlrd==2.0.1" || echo "::warning::pypdf не установился — PDF-документация читаться не будет"
 
       - name: Загрузить память бота
         id: load

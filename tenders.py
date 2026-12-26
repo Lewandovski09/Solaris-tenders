@@ -882,11 +882,12 @@ def crm_docs(st):
             if not isinstance(r, dict) or not r.get("title"):
                 continue
             d = {f: r[f] for f in ("tid", "title", "cat", "end", "uah", "at", "final", "digest", "award",
-                                  "kind", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind", "company") if r.get(f) is not None}
+                                  "kind", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind", "places", "company") if r.get(f) is not None}
             d["home"] = bool(r.get("home"))
             if r.get("info"):  # CRM дописывает поля поверх старых: пустое значение стирает прежний адрес и объём
                 for f in ("place", "place_kind", "vol"):
                     d.setdefault(f, "")
+                d.setdefault("places", [])
             d["src"] = r.get("src") or "prozorro"
             d["url"] = r.get("url") or (TENDER_URL.format(r.get("tid")) if pref == "t" else "")
             if r.get("place_manual"):
@@ -925,7 +926,7 @@ def crm_sync(st, limit=150):
 
 # ---------------- что показать в CRM: вид работ, примерная стоимость, адрес
 
-INFO_V = 3  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
+INFO_V = 4  # поднять, если поменялся расчёт: бот пересчитает открытые тендеры
 SUPPLY_WORDS = re.compile(r"постач|поставк|закупівл|закупк|придбан|procure|supply|purchase", re.I)
 _OBL = r"[А-ЯІЇЄҐ][а-яіїєґ'’ʼ-]+(?:ськ|цьк|зьк)(?:а|ої|ій|у|их)"
 TITLE_REGION = re.compile(rf"\b(?:м|с|смт)\.\s?[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?|(?:{_OBL}(?:\s*,\s*|\s+(?:та|і|й)\s+))*{_OBL}\s+(?:обл\.|област\w*)")
@@ -973,7 +974,8 @@ def clean_place(p):
     """Убирает мусор вокруг адреса: «робіт /Address: …», «(Коригування)»."""
     p = re.sub(r"^.*\b(?:address|адреса?)\s*:\s*", "", p or "", flags=re.I | re.S)
     p = re.sub(r"\s*\((?:коригування|корегування)\)", "", p, flags=re.I)
-    return p.strip(" ,;/»\"")
+    p = p.strip(" ,;/»\"")
+    return p + "." if re.search(r"\sобл$", p) else p
 
 
 def crm_place(t, cfg):
@@ -1032,12 +1034,14 @@ def round_uah(x):
 
 def crm_info(st, cfg, rec, t):
     """Дописывает в запись тендера поля для карточки CRM. Сумма есть всегда: бюджет, расчёт бота или разброс по похожим."""
-    for k in ("uah", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind"):
+    for k in ("uah", "est", "est_lo", "est_hi", "est_by", "vol", "place", "place_kind", "places"):
         rec.pop(k, None)
     rec["kind"] = crm_kind(t, cfg)
     p, pk = crm_place(t, cfg)
     if p:
         rec["place"], rec["place_kind"] = p, pk
+    if t.get("_places"):
+        rec["places"] = t["_places"]
     who = (t.get("procuringEntity") or {}).get("name")
     if who and not rec.get("company"):
         rec["company"] = short(who, 150)
@@ -1086,8 +1090,54 @@ def crm_refetch(key, rec):
     if key.startswith("un") and rec.get("url"):
         page = http(rec["url"], headers={"Accept": "text/html"}, timeout=60).decode("utf-8", "replace")
         i = page.find("Introduction")
-        desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page[i:i + 6000]))).strip() if i >= 0 else ""
+        desc = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page[i:i + 40000]))).strip() if i >= 0 else ""
     return {"title": rec.get("title") or "", "description": desc, "items": [], "procuringEntity": {}}
+
+
+def crm_gov_places(st, cfg, limit=6):
+    """Открытые тендеры Prozorro, что уже есть в CRM: место поставки или работ из карточки и документов."""
+    if not os.environ.get("CRM_SYNC_KEY", "").strip():
+        return 0
+    now, done = datetime.now(timezone.utc), 0
+    todo = [(k, r) for k, r in st.get("sent", {}).items() if isinstance(r, dict) and r.get("title") and r.get("info") != INFO_V
+            and (parse_dt(r.get("end")) or now) > now and r.get("info_try", 0) < 3]
+    for k, r in sorted(todo, key=lambda x: -(x[1].get("at") or 0))[:limit]:
+        if out_of_time():
+            break
+        try:
+            gov_place(r, fetch_tender(k), cfg)
+        except Exception as e:
+            r["info_try"] = r.get("info_try", 0) + 1
+            log("CRM, место Prozorro:", r.get("tid"), type(e).__name__)
+            continue
+        log("CRM:", r.get("tid"), "|", r.get("place") or "адреса нет")
+        done += 1
+    return done
+
+
+def gov_place(r, t, cfg):
+    docs = [d for d in t.get("documents") or [] if d.get("url") and not str(d.get("title") or "").endswith(".p7s")]
+    t["_docs"] = [d["url"] for d in sorted(docs, key=lambda d: doc_rank(d.get("title")))]
+    got = []
+    for i in t.get("items") or []:
+        x = i.get("deliveryAddress") or {}
+        p = short_address(", ".join(str(x[f]) for f in ("region", "locality", "streetAddress") if x.get(f)))
+        if p and p not in got:
+            got.append(p)
+    best = max(got, key=place_score, default="")
+    if place_score(best) < 3:
+        p, src, _ = locate_object(t, cfg)
+        if place_score(p) > place_score(best) and same_region(best, p):
+            best = p
+    for f in ("place", "place_kind", "places"):
+        r.pop(f, None)
+    if best:
+        r["place"], r["place_kind"] = short(clean_place(best), 200), "object"
+    many = got if len(got) > 1 else t.get("_places") or []
+    if many:
+        r["places"] = many[:40]
+    r["kind"] = crm_kind(t, cfg)
+    r["info"] = INFO_V
 
 
 def crm_enrich(st, cfg, limit=12):
@@ -2011,7 +2061,7 @@ def _sentence_end(text, start=0):
         nxt = text[i + 1:i + 3]
         if nxt and not re.match(r"\s+[А-ЯІЇЄҐA-Z«\"(]|\s*$", nxt + " " if len(nxt) < 2 else nxt):
             continue
-        before = re.search(r"([\w'-]+)$", text[start:i])
+        before = re.search(r"([\w'-]+)$", text[max(start, i - 25):i])
         if ch == "." and before and re.fullmatch(_ABBR, before.group(1), re.I):
             continue
         return i
@@ -2077,6 +2127,58 @@ def _addr_span(sent):
     return short(rest.strip(" ,.;:-–—"), 120)
 
 
+_SETTLE = re.compile(r"\b(?:м|с|смт|сел)\.\s?[А-ЯІЇЄҐ]|\b(?:місто|село|селище|смт)\s+[А-ЯІЇЄҐ]|\b(?:city|village|town|settlement)\b", re.I)
+_STREET_EN = re.compile(r"\b(?:street|str\.|avenue|ave\.)", re.I)
+_REG_STEM = re.compile(r"([А-ЯІЇЄҐ][а-яіїєґ'’ʼ-]{3,})(?:ськ|цьк|зьк)(?:а|ої|ій|у)\s+(?:обл|область|області)")
+
+
+def place_score(p):
+    """Точность адреса: 3 — улица и дом, 2 — населённый пункт, 1 — только область или общие слова, 0 — пусто."""
+    if not p:
+        return 0
+    if _ADDR_STREET.search(p) or (_STREET_EN.search(p) and re.search(r"\d", p)):
+        return 3
+    return 2 if _SETTLE.search(p) else 1
+
+
+def same_region(a, b):
+    """Не спорят ли адреса: если область названа в обоих, она должна совпасть."""
+    x, y = ({m.group(1)[:5].lower() for m in _REG_STEM.finditer(s or "")} for s in (a, b))
+    return not x or not y or bool(x & y)
+
+
+_NOT_SITE = re.compile(r"(?i)юридичн|поштов|р/р|рахун|банк|єдрпоу|іпн|e-?mail|тел\.|телефон|замовник\w*\s*:|учасник|подач\w* пропозиц|registered|legal address|headquarter|головн\w* офіс")
+_ADDR_PRE = re.compile(r"(?:(?:[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}(?:ська|цька|зька)\s(?:обл\.?|область)|[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}(?:ський|цький|зький)\s(?:р-н|район)|[А-ЯІЇЄҐ][\w'’ʼ-]{2,30}\s(?:ОТГ|ТГ|громада))\s?,\s?){1,3}$")
+_ADDR_FULL = re.compile(
+    r"(?:\b(?:м|с|смт|сел)\.\s?|\b(?:місто|село|селище|смт)\s+)[А-ЯІЇЄҐ][\w'’ʼ-]+(?:\s[А-ЯІЇЄҐ][\w'’ʼ-]+)?\s*,?\s*"
+    r"(?:вул\.?|вулиц[яі]|просп\.?|проспект|пров\.?|провулок|бульв?\.?|бульвар|пл\.|площа|шосе)\s*[^,;/\n]{2,40}?,?\s*(?:№\s*)?(?:буд(?:инок|\.)?\s*)?\d+(?:\s?[-/]?\s?[А-ЯІЇЄҐа-яіїєґ](?![\w'’ʼ]))?(?:/\d+)?")
+
+
+def _addr_key(p):
+    """Одинаковые адреса, записанные по-разному, — один ключ: слова улицы и номер дома."""
+    m = _ADDR_STREET.search(p) or re.search(r".*", p)
+    w = re.sub(r"(?i)\b(?:вул|вулиц[яі]|просп|проспект|пров|провулок|бульв?|бульвар|пл|площа|шосе|буд|будинок)\b\.?", " ", m.group(0))
+    return re.sub(r"[^\w/]+", "", w.lower())
+
+
+def all_places(texts, buyer=""):
+    """Все полные адреса объектов (город + улица + дом) из текстов и документов, без адреса заказчика и реквизитов."""
+    out, skip = {}, {_addr_key(buyer)} if place_score(buyer) == 3 else set()
+    for _, txt in texts:
+        txt = re.sub(r"[ \t\xa0]+", " ", txt or "")
+        for m in _ADDR_FULL.finditer(txt):
+            back = txt[max(0, m.start() - 130):m.start()].rsplit("\n", 1)[-1]
+            pre = _ADDR_PRE.search(back)
+            before = back[:pre.start()] if pre else back
+            if _NOT_SITE.search(before):
+                continue
+            p = clean_place(re.sub(r"\s+", " ", (pre.group(0) if pre else "") + m.group(0)))
+            k = _addr_key(p)
+            if k and k not in skip and (k not in out or len(p) > len(out[k])):
+                out[k] = short(p, 160)
+    return list(out.values())
+
+
 def _xml_text(z, names):
     out = []
     for n in names:
@@ -2087,6 +2189,93 @@ def _xml_text(z, names):
         x = re.sub(r"</w:p>|</a:p>|<w:br/>|</row>|</si>", "\n", x)
         out.append(html.unescape(re.sub(r"<[^>]+>", " ", x)))
     return "\n".join(out)
+
+
+def ole_text(data, low=""):
+    """Текст из старых .doc / .xls."""
+    if not low.endswith(".doc"):
+        try:
+            import xlrd
+            b = xlrd.open_workbook(file_contents=data, logfile=open(os.devnull, "w"))
+            return "\n".join(str(c.value) for s in b.sheets()[:5] for row in s.get_rows() for c in row if str(c.value).strip())
+        except Exception:
+            pass
+    # в .doc текст лежит кусками UTF-16 или cp1251 — берём связные отрезки
+    ok = r"[А-Яа-яІіЇїЄєҐґЁёA-Za-z0-9 \t\r\n.,;:!?()«»\"'’ʼ№/%+*=–—-]{12,}"
+    parts = [m.group(0) for off in (0, 1) for m in re.finditer(ok, data[off:].decode("utf-16-le", "ignore"))]
+    parts += [m.group(0) for m in re.finditer(ok, data.decode("cp1251", "ignore"))]
+    return "\n".join(p.replace("\r", "\n") for p in parts if len(re.findall(r"[а-яіїєґ]", p)) > len(p) * 0.4)
+
+
+def _run(cmd, timeout):
+    import subprocess
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+
+
+def archive_text(data, limit=10):
+    """RAR и 7z: распаковываем программой 7z, если она есть на сервере."""
+    import shutil, tempfile
+    exe = shutil.which("7z") or shutil.which("7zz")
+    if not exe:
+        return ""
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = os.path.join(d, "a.bin"), os.path.join(d, "out")
+        with open(src, "wb") as f:
+            f.write(data)
+        _run([exe, "x", "-y", "-o" + dst, src], 60)
+        out, size = [], 0
+        for root, _, fs in os.walk(dst):
+            for n in sorted(fs, key=doc_rank):
+                p = os.path.join(root, n)
+                if len(out) >= limit or os.path.islink(p) or not re.search(r"(?i)\.(pdf|docx?|xlsx?|txt)$", n):
+                    continue
+                size += os.path.getsize(p)
+                if size > 60e6:
+                    return "\n".join(out)
+                with open(p, "rb") as f:
+                    out.append(doc_text(f.read(), n))
+        return "\n".join(out)
+
+
+OCR = {"ready": None, "left": 12}  # страниц за один запуск, чтобы проверка не затягивалась
+
+
+def ocr(data, kind):
+    """Распознаёт скан. Программы ставятся на сервере GitHub один раз за запуск и только когда попался скан."""
+    import shutil, tempfile, glob
+    if OCR["left"] <= 0:
+        return ""
+    if OCR["ready"] is None:
+        have = lambda: bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
+        if not have() and os.environ.get("GITHUB_ACTIONS") == "true":
+            try:
+                _run(["sudo", "apt-get", "update", "-qq"], 90)
+                _run(["sudo", "apt-get", "install", "-y", "-qq", "tesseract-ocr", "tesseract-ocr-ukr", "tesseract-ocr-eng", "poppler-utils"], 150)
+            except Exception as e:
+                log("распознавание не установилось:", type(e).__name__)
+        OCR["ready"] = have()
+    if not OCR["ready"]:
+        return ""
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in")
+        with open(src, "wb") as f:
+            f.write(data)
+        n = min(6, OCR["left"])
+        imgs = [src]
+        if kind == "pdf":
+            _run(["pdftoppm", "-r", "200", "-gray", "-l", str(n), "-png", src, os.path.join(d, "p")], 90)
+            imgs = sorted(glob.glob(os.path.join(d, "p*.png")))
+        out = []
+        for i, im in enumerate(imgs[:n]):
+            OCR["left"] -= 1
+            _run(["tesseract", im, os.path.join(d, f"t{i}"), "-l", "ukr+eng"], 60)
+            try:
+                with open(os.path.join(d, f"t{i}.txt"), encoding="utf-8", errors="replace") as f:
+                    out.append(f.read())
+            except OSError:
+                pass
+        log("скан распознан, страниц:", len(out))
+        return "\n".join(out)
 
 
 def doc_text(data, name=""):
@@ -2103,7 +2292,7 @@ def doc_text(data, name=""):
                 return _xml_text(z, ["xl/sharedStrings.xml"] + [n for n in names if n.startswith("xl/worksheets/sheet")][:5])
             # обычный архив с документацией: читаем файлы внутри
             out = []
-            for n in [n for n in names if re.search(r"(?i)\.(pdf|docx|xlsx|txt)$", n)][:10]:
+            for n in [n for n in names if re.search(r"(?i)\.(pdf|docx?|xlsx?|txt|zip|rar|7z)$", n)][:12]:
                 try:
                     out.append(doc_text(z.read(n), n))
                 except Exception:
@@ -2115,7 +2304,14 @@ def doc_text(data, name=""):
             except ImportError:
                 return ""
             r = PdfReader(io.BytesIO(data))
-            return "\n".join((pg.extract_text() or "") for pg in r.pages[:25])
+            txt = "\n".join((pg.extract_text() or "") for pg in r.pages[:40])
+            return txt if len(re.sub(r"\s", "", txt)) > 40 * min(len(r.pages), 5) else (ocr(data, "pdf") or txt)  # скан без текста — распознаём
+        if data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":  # старые .doc и .xls
+            return ole_text(data, low)
+        if data[:6] == b"7z\xbc\xaf\x27\x1c" or data[:4] == b"Rar!":
+            return archive_text(data)
+        if data[:3] == b"\xff\xd8\xff" or data[:4] == b"\x89PNG":
+            return ocr(data, "img")
         if low.endswith((".txt", ".csv", ".html", ".htm")):
             return re.sub(r"<[^>]+>", " ", data.decode("utf-8", "replace"))
     except Exception as e:
@@ -2135,17 +2331,26 @@ def fetch_doc(url, max_mb=15):
     return data, name
 
 
-def locate_object(t, cfg, max_docs=5):
-    """Ищет место объекта: описание и поля поставки, потом файлы документации. Запоминает в t["_place"]."""
+def locate_object(t, cfg, max_docs=12):
+    """Ищет место объекта: описание и поля поставки, потом файлы документации. Запоминает в t["_place"].
+    Нашлась только область или город — читает документы дальше: вдруг там улица и дом. Все адреса объектов — в t["_places"]."""
     if "_place" in t:
         return t["_place"]
     texts = list(t.get("_texts") or [])
     if t.get("description"):
         texts.insert(0, ("описание", re.sub(r"<[^>]+>", " ", html.unescape(str(t["description"])))))
+    buyer = str(((t.get("procuringEntity") or {}).get("address") or {}).get("region") or "")
     place, src = find_place(texts)
-    checked = 0
-    if not place:
+    if t.get("title") and place_score(place) < 3:
+        p2, s2 = find_place([("название", t["title"])])
+        if place_score(p2) > place_score(place) and same_region(place, p2):
+            place, src = p2, s2
+    many = bool(MULTI.search(t.get("title") or ""))
+    checked, read = 0, []
+    if place_score(place) < 3 or many:
         for url in (t.get("_docs") or [])[:max_docs]:
+            if checked and out_of_time():
+                break
             try:
                 data, name = fetch_doc(url)
             except Exception as e:
@@ -2154,10 +2359,21 @@ def locate_object(t, cfg, max_docs=5):
             txt = doc_text(data, name)
             t.setdefault("_doc_cache", {})[url] = txt
             checked += 1
-            if txt:
-                place, src = find_place([("документ «" + short(name, 60) + "»", txt)])
-                if place:
-                    break
+            if not txt:
+                continue
+            label = "документ «" + short(name, 60) + "»"
+            read.append((label, txt))
+            p2, s2 = find_place([(label, txt)])
+            if place_score(p2) > place_score(place) and same_region(place, p2) and _addr_key(p2) != _addr_key(buyer):
+                place, src = p2, s2
+            if place_score(place) == 3 and not many:
+                break
+    found = [p for p in all_places(texts[:1] + [x for x in texts[1:] if x[0] != "страница тендера"] + read, buyer) if same_region(place, p)]
+    if place_score(place) < 3 and len(found) == 1:
+        place, src = found[0], (read[-1][0] if read else src)
+    elif place_score(place) < 3 and len(found) > 1 and len(found) <= 40:
+        place, src = place or found[0], src or (read[-1][0] if read else "")
+    t["_places"] = found[:40] if len(found) > 1 else []
     t["_place"] = (place, src, checked)
     return t["_place"]
 
@@ -4147,6 +4363,32 @@ def main():
         if ms.get("last_uid"):
             ms["last_uid"] = min(int(ms["last_uid"]), 7)   # перечитать письмо «Столичний млин»
         (st.get("commercial") or {}).pop("last", None)
+    if mode == "places":
+        now = datetime.now(timezone.utc)
+        for pref, store in (("c", st.get("comm_sent", {})), ("t", st.get("sent", {}))):
+            for k, r in store.items():
+                end = parse_dt(r.get("end")) if isinstance(r, dict) and r.get("end") else None
+                if not isinstance(r, dict) or not r.get("title") or (end and end < now) or (not end and now_ts() - (r.get("at") or 0) > 45 * 86400):
+                    continue
+                old, new = r.get("place"), dict(r)
+                try:
+                    if pref == "t":
+                        t = fetch_tender(k)
+                        gov_place(new, t, cfg)
+                    else:
+                        t = crm_refetch(k, new)
+                        new["place"], new["place_kind"] = crm_place(t, cfg)
+                        new["places"] = t.get("_places")
+                except Exception as e:
+                    log("МЕСТА", r.get("tid"), "ошибка", type(e).__name__, e)
+                    continue
+                log("МЕСТА", r.get("tid"), "|", short(r["title"], 70), "\n   было:", old, "\n   стало:", new.get("place"), new.get("place_kind"), "\n   все:", new.get("places"),
+                    "\n   документы:", len(t.get("_docs") or []), [len(x) for x in (t.get("_doc_cache") or {}).values()])
+                if place_score(new.get("place")) < 3:
+                    for u, x in (t.get("_doc_cache") or {}).items():
+                        hit = [short(l, 160) for l in x.split("\n") if re.search(r"(?i)адрес|місц|address|location|обл|вул\.|м\. ", l)][:12]
+                        log("      ", u[-34:], hit)
+        return
     if mode == "where":
         CFG_LOGIN["on"] = CFG_LOGIN["on"] or os.environ.get("ETENDER_TRY_LOGIN") == "1"  # разовая проверка входа  # где объект: arg — ссылки Zakupivli.Pro или id E-Tender через запятую (только в журнал)
         for a in [x.strip() for x in os.environ.get("ARG", "").split(",") if x.strip()]:
@@ -4307,6 +4549,7 @@ def main():
     prune(st)
     try:
         crm_enrich(st, cfg)
+        crm_gov_places(st, cfg)
     except Exception:
         log("CRM, поля:", traceback.format_exc()[-400:])
     try:
