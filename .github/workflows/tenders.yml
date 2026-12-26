@@ -72,7 +72,7 @@ jobs:
       # Если задан секрет TENDERS_STATE_KEY — память хранится зашифрованной (state.enc).
       - name: Сохранить память бота
         id: save
-        if: always() && steps.load.outcome == 'success' && steps.run.outcome != 'skipped' && contains(fromJSON('["check","cmd","commercial","cleanup","refresh","purge_gov","delete","relocate","setplace","webhook","webhook-off"]'), github.event.inputs.mode || 'check')
+        if: always() && steps.load.outcome == 'success' && steps.run.outcome != 'skipped' && contains(fromJSON('["check","cmd","commercial","open","cleanup","refresh","purge_gov","delete","relocate","setplace","webhook","webhook-off"]'), github.event.inputs.mode || 'check')
         env:
           STATE_KEY: ${{ secrets.TENDERS_STATE_KEY }}
         run: bash scripts/state.sh save
