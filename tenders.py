@@ -2514,7 +2514,7 @@ def commercial_card(st, cfg, tg, t, src, url, deadline, extra, ident):
     return commercial_message(t, src, url, reasons, home, deadline, extra, cfg), home
 
 
-def queue_digest(st, cfg, t, src, url, deadline):
+def queue_digest(st, cfg, t, src, url, deadline, key=None):
     place = (t.get("_place") or (None,))[0]
     where = place or short_address(region_label(t), brief=True) or "область не указана"
     amount, cur, _ = tender_value(t)
@@ -2525,7 +2525,22 @@ def queue_digest(st, cfg, t, src, url, deadline):
         "budget": fmt_money(amount, cur) if amount else None,
         "est": round(t["_est"]) if t.get("_est") else None,
         "est_why": None if t.get("_est") else (t.get("_est_why") or estimate_why(t)),
-        "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg)})
+        "kind": "unclear" if t.get("_unclear") else work_kind(t, cfg), "key": key})
+
+
+def _digest_like_crm(st, x):
+    """Место и сумма в сводке — те же, что в карточке CRM: группа и CRM не должны расходиться."""
+    r = st.get("comm_sent", {}).get(x.get("key") or "")
+    if not isinstance(r, dict) or not r.get("info"):
+        return
+    if r.get("place"):
+        x["where"] = ("" if r.get("place_kind") == "object" else "объект не указан, заказчик: ") + r["place"]
+    usd = RATES.get("USD") or 42
+    if r.get("est") and not x.get("budget"):
+        x["est"] = round(r["est"] / usd / 100) * 100
+        x["est_by"] = r.get("est_by")
+        if r.get("est_by") == "similar":
+            x["est_lo"], x["est_hi"] = (round(r[k] / usd / 100) * 100 for k in ("est_lo", "est_hi"))
 
 
 DIGEST_KEEP_DAYS = 7  # тендеры из рассылок без срока держим в сводке не дольше недели
@@ -2585,10 +2600,11 @@ def _digest_line(i, x):
             + (f"    🏢 {esc(to_ru(x['who']))}\n" if x.get("who") else "")
             + f"    📍 {esc(to_ru(x.get('where') or 'область не указана'))}\n"
             + f"    💰 Бюджет: {esc(x.get('budget') or 'не указан')}"
-            + (f" · оценка бота ≈{x['est']:,} $".replace(",", " ") if x.get("est")
+            + (f" · грубо ≈{x['est']:,} $; похожие стоят {x['est_lo']:,}–{x['est_hi']:,} $".replace(",", " ").replace(";", ",") if x.get("est") and x.get("est_lo")
+               else f" · оценка бота {'от ' if x.get('est_by') == 'part' else ''}≈{x['est']:,} $".replace(",", " ") if x.get("est")
                else f" · оценить не удалось: {esc(x['est_why'])}" if not x.get("budget") and x.get("est_why")
                else " · оценки нет: мало данных" if not x.get("budget") else "")
-            + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n   ") + f" · {esc(x.get('src'))}\n")
+            + (f"\n    ⏳ до {end.astimezone(KYIV):%d.%m}" if end else "\n    ⏳ срок не указан") + f" · {esc(x.get('src'))}\n")
 
 
 def send_digest(st, cfg, tg, force=False):
@@ -2609,6 +2625,8 @@ def send_digest(st, cfg, tg, force=False):
     if not q:
         log("Сводка других областей: все тендеры уже закрыты на площадках")
         return
+    for x in q:
+        _digest_like_crm(st, x)
     q.sort(key=lambda x: ((x.get("cat") or "")[:2] not in ("☀️", "🔋"), x.get("end") or "9"))
     total = len(q)
     head = f"🗂 <b>Тендеры других областей</b> · {total}\n<i>Одесская область приходит сразу отдельными карточками</i>\n"
@@ -2669,7 +2687,7 @@ def _send_commercial(st, cfg, tg, key, t, src, url, deadline, extra, ident):
         return False
     if not home and (cfg.get("digest") or {}).get("enabled", True):
         # другие области — не карточкой, а в ежедневную сводку
-        queue_digest(st, cfg, t, src, url, deadline)
+        queue_digest(st, cfg, t, src, url, deadline, key)
         st.setdefault("comm_sent", {})[key] = {"tid": ident, "title": short(t.get("title"), 300), "at": now_ts(),
                                               "mid": None, "digest": True, "final": True, "cat": tender_category(t, cfg)[0],
                                               "home": False, "url": url, "src": src,
