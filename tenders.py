@@ -2194,7 +2194,7 @@ def _same_addr(a, b):
     if not ra or not rb or ta != tb:
         return a == b and ta == tb
     return (ra.group(2).startswith(rb.group(2)) or rb.group(2).startswith(ra.group(2))) and re.match(r"\d+", ra.group(2)).group(0) == re.match(r"\d+", rb.group(2)).group(0) \
-        and max(difflib.SequenceMatcher(None, x, y).ratio() for x, y in ((ra.group(1), rb.group(1)), (ra.group(1)[-9:], rb.group(1)[-9:]))) >= 0.8
+        and max(difflib.SequenceMatcher(None, x, y).ratio() for x, y in ((ra.group(1), rb.group(1)), (ra.group(1)[-9:], rb.group(1)[-9:]))) >= 0.75
 
 
 _INST = re.compile(r"(?i)лікарн|амбулатор|диспансер|поліклінік|ліце[йю]|гімназ|школа|дитяч\w* сад|центр первинної|медичн\w* центр|заклад з надання|пологов|насосн\w* станц|hospital|clinic|school|lyceum")
