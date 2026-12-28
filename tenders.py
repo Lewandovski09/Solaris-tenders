@@ -306,7 +306,7 @@ def load_config():
 # ---------------------------------------------------------------- Telegram
 
 class TG:
-    thread, err = None, ""
+    thread, err, quiet = None, "", False
 
     def __init__(self):
         self.token = os.environ.get("TELEGRAM_TOKEN", "").strip()
