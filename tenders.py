@@ -316,6 +316,22 @@ class TG:
         self.err = ""
         self.dry = not (self.token and self.chat)
         self.sent_now = 0
+        # Тихий режим (решение владельца 28.12.2026): тендеры, сводки и итоги видны только в CRM, в группу не пишем.
+        # Предупреждения о сбоях уходят в раздел ALERT_TOPIC («Сервис»), иначе поломку никто не заметит.
+        self.quiet = os.environ.get("GROUP_QUIET", "").strip() == "1"
+        th = os.environ.get("ALERT_TOPIC", "").strip()
+        self.alert_thread = int(th) if th.isdigit() else None
+        self.dry = self.dry or self.quiet
+
+    def alert(self, text):
+        """Сбой бота: уходит и в тихом режиме."""
+        if not self.quiet:
+            return self.send(text)
+        was, self.quiet, self.thread = (self.quiet, self.thread), False, self.alert_thread
+        try:
+            return self.send(text)
+        finally:
+            self.quiet, self.thread = was
 
     def call(self, method, payload, quiet=False):
         if not self.token:
@@ -356,6 +372,9 @@ class TG:
         if not self.token or not (chat or self.chat):
             log("[dry-run]\n" + re.sub(r"<[^>]+>", "", text))
             return None
+        if self.quiet and str(chat or self.chat) == self.chat:
+            log("Тихий режим: в группу не отправлено")
+            return None
         first = None
         for i, part in enumerate(split_html(text)):
             payload = {"chat_id": chat or self.chat, "text": part, "parse_mode": "HTML",
@@ -386,7 +405,7 @@ class TG:
 def chat_moved(st, tg):
     """Бота перевели в другую группу. Номера старых карточек там означают чужие сообщения, поэтому помечаем их
     минусом: обновления придут новым сообщением, а не ответом. В новую группу — список открытых тендеров."""
-    if not tg.token or not tg.chat:
+    if not tg.token or not tg.chat or getattr(tg, "quiet", False):
         return False
     mark = hashlib.sha1(tg.chat.encode()).hexdigest()[:12]  # память лежит в открытой ветке: айди группы туда не пишем
     old = st.get("chat")
@@ -421,7 +440,7 @@ def alert_once(st, tg, key, text, every_hours=12):
     if now_ts() - al.get(key, 0) < every_hours * 3600:
         return
     al[key] = now_ts()
-    tg.send(text)
+    getattr(tg, "alert", tg.send)(text)
 
 
 # ---------------------------------------------------------------- фильтр
@@ -3533,7 +3552,7 @@ def commercial_scan(st, cfg, tg):
         try:
             fn(st, cfg, tg)
             if s.get("fails", 0) >= 3 and not quiet:
-                tg.send(f"✅ {names[name]} снова работает — тендеры загружаются.")
+                getattr(tg, "alert", tg.send)(f"✅ {names[name]} снова работает — тендеры загружаются.")
             s["fails"] = 0
         except Exception as e:
             s["fails"] = s.get("fails", 0) + 1
@@ -4551,7 +4570,7 @@ def main():
         st = load_state()
     except StateCorrupt as e:
         log(str(e))
-        tg.send("🆘 Память бота тендеров повреждена — бот остановлен, чтобы не прислать всё заново и не затереть её. "
+        tg.alert("🆘 Память бота тендеров повреждена — бот остановлен, чтобы не прислать всё заново и не затереть её. "
                 "Проверьте ветку <code>state</code> в репозитории (прошлая версия памяти — в ветке <code>state-prev</code>).")
         sys.exit(1)
     RUN["st"], RUN["saved"] = st, now_ts()
@@ -4787,7 +4806,7 @@ def prozorro_run(st, cfg, tg, start, pz):
     try:
         feed_scan(st, cfg, start + FEED_BUDGET_SEC)
         if pz.get("fails", 0) >= 3:
-            tg.send("✅ Prozorro снова отвечает, тендеры проверяются.")
+            getattr(tg, "alert", tg.send)("✅ Prozorro снова отвечает, тендеры проверяются.")
         pz["fails"] = 0
     except Exception as e:
         pz["fails"] = pz.get("fails", 0) + 1

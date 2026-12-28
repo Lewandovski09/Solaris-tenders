@@ -54,6 +54,8 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GROUP_QUIET: "1"   # 1 — в группу не писать, тендеры только в CRM; пусто — как раньше
+          ALERT_TOPIC: "7"   # раздел «Сервис»: сбои бота в тихом режиме
           STATE_DIR: state
           INBOX_KEY: ${{ secrets.INBOX_KEY }}
           INBOX_DIR: inbox
